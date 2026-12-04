@@ -25,9 +25,6 @@ namespace {
 
 enum class State { Idle, Pending, Passthrough, Triggered };
 
-// 本程序注入的按键带这个标记，钩子见到就直接放行
-constexpr ULONG_PTR kInjectMarker = 0x54425055;
-
 // 主线程改设置，钩子线程读
 std::atomic<bool> s_enabled{true};
 std::atomic<int> s_thresholdMs{kDefaultLongPressMs};
@@ -73,7 +70,7 @@ INPUT KeyInput(DWORD vk, DWORD scan, bool up, bool extended) {
     in.ki.wVk = static_cast<WORD>(vk);
     in.ki.wScan = static_cast<WORD>(scan ? scan : MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
     in.ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (extended ? KEYEVENTF_EXTENDEDKEY : 0);
-    in.ki.dwExtraInfo = kInjectMarker;
+    in.ki.dwExtraInfo = kHookInputMarker;
     return in;
 }
 
@@ -122,7 +119,7 @@ INPUT MouseInput(UINT vk, bool up) {
             in.mi.mouseData = vk == VK_XBUTTON1 ? XBUTTON1 : XBUTTON2;
             break;
     }
-    in.mi.dwExtraInfo = kInjectMarker;
+    in.mi.dwExtraInfo = kHookInputMarker;
     return in;
 }
 
@@ -325,7 +322,7 @@ void ForgetLostWin(bool keyDown, DWORD time) {
 
 // 鼠标事件：返回 true 表示吞掉
 bool HandleMouse(WPARAM msg, const MSLLHOOKSTRUCT& m) {
-    if (m.dwExtraInfo == kInjectMarker) return false;
+    if (m.dwExtraInfo == kHookInputMarker) return false;
     if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
         // Ctrl + 滚轮缩放、Shift + 滚轮横着滚：单独的修饰键这次不算
         if (s_press.state == Press::Modifier && !s_press.fired) {
@@ -420,7 +417,7 @@ void TakeBindings() {
 
 // 返回 true 表示吞掉这个按键事件
 bool HandleKey(WPARAM msg, const KBDLLHOOKSTRUCT& k) {
-    if (k.dwExtraInfo == kInjectMarker) return false;
+    if (k.dwExtraInfo == kHookInputMarker) return false;
 
     bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     bool isWin = k.vkCode == VK_LWIN || k.vkCode == VK_RWIN;

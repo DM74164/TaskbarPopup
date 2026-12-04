@@ -72,9 +72,9 @@ bool OnlyOwnScreen(HMONITOR monitor) {
 
 }  // namespace
 
-bool IsTaskbarWindow(HWND h) {
+bool IsTaskbarWindow(HWND h, bool requireTitle) {
     if (!IsWindowVisible(h)) return false;
-    if (GetWindowTextLengthW(h) == 0) return false;
+    if (requireTitle && GetWindowTextLengthW(h) == 0) return false;
     if (IsOwnProcess(h)) return false;
 
     LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);

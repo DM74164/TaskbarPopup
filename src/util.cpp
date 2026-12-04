@@ -481,7 +481,7 @@ bool ThemeIsLight(int theme, bool taskbar) {
     return value != 0;
 }
 
-bool CaptureScreen(const RECT& area, std::vector<DWORD>& pixels) {
+bool CaptureScreen(const RECT& area, std::vector<DWORD>& pixels, bool includeLayered) {
     int w = area.right - area.left, h = area.bottom - area.top;
     if (w <= 0 || h <= 0) return false;
     BITMAPINFO bi = {};
@@ -501,8 +501,8 @@ bool CaptureScreen(const RECT& area, std::vector<DWORD>& pixels) {
     if (dib && bits) {
         HGDIOBJ old = SelectObject(mem, dib);
         if (old && old != HGDI_ERROR) {
-            // CAPTUREBLT：分层窗口也要截进来
-            ok = BitBlt(mem, 0, 0, w, h, screen, area.left, area.top, SRCCOPY | CAPTUREBLT) != FALSE;
+            DWORD rasterOp = includeLayered ? SRCCOPY | CAPTUREBLT : SRCCOPY;
+            ok = BitBlt(mem, 0, 0, w, h, screen, area.left, area.top, rasterOp) != FALSE;
             if (ok) {
                 GdiFlush();
                 const DWORD* src = static_cast<const DWORD*>(bits);

@@ -200,7 +200,7 @@ void Process(GlassShot& out, float scale, int style) {
 
 }  // namespace
 
-bool Glass::Shoot(const RECT& window, float scale, int style, GlassShot& out, const GlassSnapshot* same) {
+bool Glass::Shoot(const RECT& window, float scale, int style, GlassShot& out, const GlassSnapshot* same, bool includeLayered) {
     RECT area = ShotArea(window, scale);
     out.area = area;
     out.w = std::max(0L, area.right - area.left);
@@ -211,7 +211,7 @@ bool Glass::Shoot(const RECT& window, float scale, int style, GlassShot& out, co
         out.w = out.h = 0;
         return same == nullptr;
     }
-    if (!CaptureScreen(area, out.raw)) {
+    if (!CaptureScreen(area, out.raw, includeLayered)) {
         if (same) return false;
         out.raw.assign(static_cast<size_t>(out.w) * out.h, 0xFF202024);
     }
@@ -263,6 +263,7 @@ struct GlassCapture::Job {
     UINT message = 0;
     GlassSnapshot previous;
     Result result{};
+    bool includeLayered = true;
     std::atomic<bool> ready{false};
 };
 
@@ -270,18 +271,20 @@ void CALLBACK GlassCapture::Run(PTP_CALLBACK_INSTANCE, void* context) {
     std::unique_ptr<std::shared_ptr<Job>> request(static_cast<std::shared_ptr<Job>*>(context));
     Job& job = **request;
     Result& result = job.result;
-    result.changed = Glass::Shoot(result.window, result.scale, result.style, result.shot, &job.previous);
+    result.changed = Glass::Shoot(result.window, result.scale, result.style, result.shot, &job.previous, job.includeLayered);
     job.previous = {};
     if (!result.changed) result.shot = {};
     job.ready.store(true, std::memory_order_release);
     PostMessageW(job.window, job.message, 0, 0);
 }
 
-bool GlassCapture::Start(HWND window, UINT message, UINT generation, RECT area, float scale, const Glass& glass, bool compare) {
+bool GlassCapture::Start(HWND window, UINT message, UINT generation, RECT area, float scale, const Glass& glass, bool compare,
+                         bool includeLayered) {
     if (!window || m_job) return false;
     auto job = std::make_shared<Job>();
     job->window = window;
     job->message = message;
+    job->includeLayered = includeLayered;
     if (compare) job->previous = glass.Snapshot();
     job->result = {generation, area, scale, glass.Style()};
     auto* request = new std::shared_ptr<Job>(job);

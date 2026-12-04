@@ -884,7 +884,10 @@ std::vector<OtherTarget> FindOtherTargets(HMONITOR except, HWND skip = nullptr) 
     EnumWindows(
         [](HWND hwnd, LPARAM param) -> BOOL {
             auto& c = *reinterpret_cast<Ctx*>(param);
-            if (hwnd == c.skip || !IsTaskbarWindow(hwnd) || IsIconic(hwnd)) return TRUE;
+            // 无边框游戏可能没有窗口标题，仍能接回它的全屏状态。
+            if (hwnd == c.skip || !IsTaskbarWindow(hwnd, false) || IsIconic(hwnd) ||
+                InList(GetClassNameStr(hwnd), kTransientClasses))
+                return TRUE;
             HMONITOR m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
             if (!m || m == c.except) return TRUE;
             for (const OtherTarget& o : c.found)

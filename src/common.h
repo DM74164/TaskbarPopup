@@ -152,6 +152,7 @@ struct Settings {
     ModuleSet modules[kSideCount];
     std::wstring savedLayout[kSideCount];  // 编辑模式里“保存当前布局”存下的，空 = 没存过
     int trayStyle = 0;           // 托盘图标的样式，见 TrayStyle
+    std::vector<std::wstring> hiddenTrayIcons;  // 拖出隐藏的图标，旧到新排列
     int popupScale = 100;        // 迷你任务栏大小，百分比（在显示器缩放的基础上再乘），编辑模式里拖面板的边改
     int popupRadius = 22;        // 迷你任务栏的圆角半径，像素（按 100% 大小算）
     int popupLength = 0;         // 迷你任务栏的长度（横排是宽，竖排是高）：占那条屏幕边的千分之几，0 = 跟着内容
@@ -236,6 +237,7 @@ std::wstring SettingsFile();  // SettingsDir() 下的 settings.ini
 void EnsureUnicodeIni();      // 写 settings.ini 之前调用：保证它是 UTF-16 编码
 void LoadSettings();
 void SaveSettings();
+bool SaveHiddenTrayIcons(std::vector<std::wstring> icons);
 // 一份布局（显示哪些、顺序、大小、自由布局）写成一串字 / 从一串字读回来（读不出返回 false）
 std::wstring ModuleSetText(const ModuleSet& mods);
 bool ParseModuleSetText(const std::wstring& text, ModuleSet& mods);
@@ -257,6 +259,7 @@ void ApplySettings();
 // 本程序打开了系统的“自动隐藏任务栏”时记在设置文件里，异常退出后下次启动时把它关回去
 bool GetRestoreAutoHideFlag();
 void SetRestoreAutoHideFlag(bool value);
+void SetDesktopIconsHiddenFlag(bool hidden);
 
 // 测试时可以用 -DTP_ANIM_SCALE=10 把所有动画放慢 10 倍，方便截图检查
 #ifndef TP_ANIM_SCALE
@@ -279,8 +282,7 @@ constexpr UINT WM_APP_AUTOHIDE_ON = WM_APP + 4;   // 动画线程通知：开自
 constexpr UINT WM_APP_UPDATE = WM_APP + 5;        // 检查更新的线程通知：结果出来了，交给 Update_OnResult
 constexpr UINT WM_APP_TRAY_LAUNCH = WM_APP + 7;   // 左键找不到图标时通知主窗口启动程序，lParam 是程序路径
 constexpr UINT WM_APP_WINTAP = WM_APP + 8;        // 钩子线程通知：任务栏藏着时短按了 Win（wParam 是键码），交给 Popup_StartMenu
-constexpr UINT WM_APP_TRAY_PEEK = WM_APP + 10;    // 点托盘图标的线程要求：wParam 1 = 临时显示藏着的任务栏 lParam，0 = 藏回去，
-                                                  // 2 = 只记下（资源管理器会自己把它升上来）。交给 Fullscreen_PeekTaskbar，返回 1 = 是本程序藏的
+constexpr UINT WM_APP_TRAY_PEEK = WM_APP + 10;    // lParam 为任务栏；wParam 1 = 临时显示，2 = 只记下，其他为请求藏回去的点击编号
 
 // ---------------- 最大化 / 全屏时隐藏任务栏 ----------------
 void Fullscreen_SetEnabled(bool enabled);
@@ -341,6 +343,7 @@ void DesktopIcons_Finish(DWORD ms);     // 退出时：摆回去并结束线程�
 
 // ---------------- 键盘钩子（在单独的线程上运行）----------------
 bool Hook_Install();
+constexpr ULONG_PTR kHookInputMarker = 0x54425055;  // 本程序发出的输入直接通过快捷键钩子
 void Hook_Uninstall();
 void Hook_Configure(bool enabled, int thresholdMs);
 // 任务栏藏着时短按 Win 不直接交给系统，通知主线程（WM_APP_WINTAP）先弹迷你任务栏再打开开始菜单
@@ -362,7 +365,7 @@ struct WindowEntry {
 // monitor：迷你任务栏弹在哪块屏幕上。系统设置成多块屏幕上的任务栏只显示自己屏幕上的窗口时，照样只列这块屏上的
 // （设置里的 popupWindows 可以改成总是列所有屏幕上的，或者总是只列这块屏上的）
 std::vector<WindowEntry> EnumerateWindows(HWND foreground, int iconPx, HMONITOR monitor);
-bool IsTaskbarWindow(HWND h);  // 按任务栏 / Alt+Tab 的规则算是应用窗口
+bool IsTaskbarWindow(HWND h, bool requireTitle = true);  // 按任务栏 / Alt+Tab 的规则算是应用窗口
 void Windows_ClearCache();
 
 // ---------------- 固定在任务栏的应用 ----------------
@@ -457,21 +460,34 @@ void Thumb_Destroy();
 struct TrayApp {
     std::wstring name, exe;
     std::shared_ptr<Gdiplus::Bitmap> icon;       // 托盘上的图标，原来的大小（不缩放，画的时候按整像素缩放）
-    std::shared_ptr<Gdiplus::Bitmap> iconLarge;  // 程序本身的高清图标，和托盘图标看上去一样才有：比 icon 画得大时用
+    std::shared_ptr<Gdiplus::Bitmap> iconLarge;  // 与当前托盘图案相符的更大版本
     bool promoted = false;  // 用户设成在任务栏上一直显示
-    std::vector<GUID> iconGuids;  // 同一个程序可能留下多条托盘图标记录
+    NOTIFYICONIDENTIFIER iconId{};  // GUID 或实际登记的窗口与 UID
+    DWORD ownerPid = 0;     // 避免窗口句柄被其它进程重用时点错
+    bool exact = false;     // 已确认登记的图标，只按标识定位
+    int ordinal = 0;       // 同一应用有同名图标时，用序号区分提示文字
+    std::wstring trayRecord;  // Win11 持久的 NotifyIconSettings 子键
+    ULONGLONG ownerStart = 0;  // 区分跨重启复用的 PID 与窗口句柄
 };
 struct TrayMenuAnchor {
     POINT at{};    // 点击的格子旁，屏幕坐标
     int edge = -1;
+    HMONITOR monitor = nullptr;
 };
 void Tray_Refresh();                    // 在后台重新读一遍（已经在读就不管）
-std::vector<TrayApp> Tray_Hidden();     // 最近读到的、正在运行、收在“隐藏的图标”里的
+std::vector<TrayApp> Tray_Hidden();  // 系统隐藏托盘中在迷你栏可见的图标
+bool Tray_SameIcon(const TrayApp& first, const TrayApp& second);
+bool Tray_HideIcon(const TrayApp& app);
+std::optional<TrayApp> Tray_UndoHide();
+bool TrayDrag_Begin(HWND owner, POINT at, int pixels, std::shared_ptr<Gdiplus::Bitmap> icon);
+void TrayDrag_Move(POINT at);
+void TrayDrag_End(bool dissolve);
 void Tray_Click(const TrayApp& app, bool right, TrayMenuAnchor anchor = {});
 bool Tray_IsMenuWindow(HWND hwnd);
 bool Tray_MenuShowing();
 void Tray_ShowHidden();                 // 展开系统的“隐藏的图标”
 bool Tray_Busy();                       // 还在系统托盘里找、点
+bool Tray_IsCurrentCleanup(WPARAM serial);
 void Tray_RepairVeil();                 // 点托盘图标时调透明的任务栏、隐藏的图标没放回（崩溃、被结束）：放回来
 
 // ---------------- 迷你任务栏 ----------------
@@ -664,7 +680,8 @@ public:
     // 截 window 四周（再多一圈）的屏幕，模糊、提高饱和度（style：GlassStyle，Win11 原版模糊得更厉害）。
     // 不碰任何成员，可以在后台线程里调用。
     // same 不为空、范围相同、截到的和它一模一样（或者截图失败）时不做后面的处理，返回 false
-    static bool Shoot(const RECT& window, float scale, int style, GlassShot& out, const GlassSnapshot* same = nullptr);
+    static bool Shoot(const RECT& window, float scale, int style, GlassShot& out, const GlassSnapshot* same = nullptr,
+                      bool includeLayered = true);
     // 截下 window（要画玻璃的窗口在屏幕上的位置）后面的背景，按现在的材质处理
     void Capture(const RECT& window, float scale);
     // 背景换成更大的 window 后面的：旧截图范围里那块用旧的原图（窗口自己正盖在上面），其余从屏幕上截。
@@ -780,7 +797,8 @@ public:
     GlassCapture() = default;
     GlassCapture(GlassCapture&&) noexcept = default;
     GlassCapture& operator=(GlassCapture&&) noexcept = default;
-    bool Start(HWND window, UINT message, UINT generation, RECT area, float scale, const Glass& glass, bool compare = true);
+    bool Start(HWND window, UINT message, UINT generation, RECT area, float scale, const Glass& glass, bool compare = true,
+               bool includeLayered = true);
     bool Pending() const { return m_job != nullptr; }
     std::optional<Result> Take();
 
@@ -831,7 +849,7 @@ std::wstring TrF(const wchar_t* zhFormat, ...);  // Tr 以后按格式填进参�
 std::wstring LogFile();
 void WaitForVBlank();  // 等到下一次屏幕刷新，让动画按显示器的节奏走
 bool AnimationsOn();   // Windows 设置“辅助功能 → 视觉效果 → 动画效果”开着
-bool CaptureScreen(const RECT& area, std::vector<DWORD>& pixels);  // 截屏，BGRA，不透明
+bool CaptureScreen(const RECT& area, std::vector<DWORD>& pixels, bool includeLayered = true);  // 截屏，BGRA，不透明
 void SetWindowRectAsync(HWND hwnd, const RECT& rect);  // 挪别的程序的窗口：异步、不激活、不改层次
 
 // System.AppUserModel.ID，自己定义一份，免得依赖 propkey.h 的链接方式

@@ -17,6 +17,20 @@ env:
   TP_ZIP_SUFFIX: ${{ startsWith(github.ref, 'refs/tags/v') && format('_{0}', github.ref_name) || '' }}
 
 jobs:
+  windows-regressions:
+    name: Windows regression checks
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build regression checks
+        run: |
+          cmake -S . -B build -A x64 -DBUILD_TESTING=ON
+          cmake --build build --config Release --target TaskbarPopupChecks
+
+      - name: Run regression checks
+        run: ctest --test-dir build -C Release --output-on-failure
+
   build-x64:
     name: Build x64
     runs-on: ubuntu-24.04
@@ -134,9 +148,9 @@ jobs:
 
   release:
     name: Release
-    needs: [build-x64, build-arm64]
+    needs: [windows-regressions, build-x64, build-arm64]
     # ARM64 编不过（平时只用 MinGW 编 x64）时照常发 x64 版，只是这次没有 arm64 的 zip
-    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-x64.result == 'success'
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-x64.result == 'success' && needs.windows-regressions.result == 'success'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

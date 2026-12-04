@@ -28,13 +28,14 @@ constexpr double kFadeMs = 180.0 * TP_ANIM_SCALE;
 constexpr double kKnobMs = 150.0 * TP_ANIM_SCALE;
 
 // ---- 尺寸（96 DPI 下的像素，乘 s_scale 得到物理像素） ----
-constexpr float kShadow = 28;   // 面板外面留给阴影的一圈
-constexpr float kPad = 20;      // 面板内边距
-constexpr float kColW = 360;    // 右边内容的宽度（英文界面宽一些，见 ColW）
-constexpr float kColWEnglish = 430;
-constexpr float kNavW = 140;    // 左边导航至少这么宽，字长的话跟着宽
-constexpr float kNavGap = 16;   // 导航和内容之间
-constexpr float kNavItemH = 38;
+constexpr float kShadow = 24;   // 面板外面留给阴影的一圈
+constexpr float kPad = 22;      // 面板内边距
+constexpr float kColW = 488;    // 右边内容的宽度（英文界面宽一些，见 ColW）
+constexpr float kColWEnglish = 528;
+constexpr float kNavW = 128;    // 左边导航至少这么宽，字长的话跟着宽
+constexpr float kNavGap = 20;   // 导航和内容之间
+constexpr float kNavItemH = 36;
+constexpr float kContentH = 442;  // 常用页面共用的高度，换页时控件不会跟着窗口缩放
 constexpr float kHeaderH = 52;  // 标题栏（可以拖动）
 constexpr float kGroupTitleH = 24;
 constexpr float kGroupGap = 12;
@@ -48,12 +49,14 @@ enum Page {
 };
 const wchar_t* const kPageNames[kPageCount] = {L"任务栏", L"迷你任务栏", L"状态和控制", L"大小和位置", L"多屏幕",
                                                L"外观",   L"方案和备份", L"快捷键",     L"启动和更新"};
+const std::vector<const wchar_t*> kSections[kPageCount] = {
+    {L"全屏与小窗口", L"应用名单"}, {}, {}, {L"大小", L"位置"}, {},
+    {L"界面", L"迷你任务栏"}, {}, {L"常用呼出", L"分栏呼出", L"窗口与屏幕"}, {}};
 
 // 开关
-enum Toggle { kAutoHide, kKeepFloats, kPinTopmost, kLongPress, kPinned, kVolume, kRadios, kTray, kAutoStart, kUpdates, kPerScreen,
-             kAlwaysHide, kFlashAlert, kEdgePopup, kMedia, kIme, kBattery, kClock, kClockSeconds, kClockWeekday, kClockDate,
-             kShowTitle, kKeepOtherBars, kMarkScreens, kBrightAll, kBright, kVolumeCapsule, kBrightCapsule, kShowStart,
-             kShowWindows, kToggleCount };
+enum Toggle { kAutoHide, kKeepFloats, kPinTopmost, kLongPress, kPinned, kAutoStart, kUpdates, kPerScreen,
+             kAlwaysHide, kFlashAlert, kEdgePopup, kClockSeconds, kClockWeekday, kClockDate, kShowTitle,
+             kKeepOtherBars, kMarkScreens, kBrightAll, kVolumeCapsule, kBrightCapsule, kToggleCount };
 struct ToggleText {
     const wchar_t* label;
     const wchar_t* sub;  // 可以为空
@@ -64,31 +67,21 @@ const ToggleText kToggleText[kToggleCount] = {
     {L"固定的小窗口在所有窗口上面", nullptr},
     {L"长按 Win 键弹出迷你任务栏", L"左键单击托盘图标也能弹出"},
     {L"显示固定在任务栏的应用", nullptr},
-    {L"显示音量调节", nullptr},
-    {L"显示 Wi-Fi 和蓝牙开关", L"右键按钮弹出网络、蓝牙列表"},
-    {L"显示托盘里隐藏的图标", L"左键、右键和在系统托盘里点一样"},
     {L"开机自动启动", nullptr},
     {L"自动检查更新", L"每天看一次 GitHub 上有没有新版本"},
     {L"每块屏幕分别设置位置和对齐", L"改的是设置窗口所在的那块屏幕"},
     {L"一直隐藏任务栏", L"没有窗口最大化时也藏着，鼠标碰到屏幕边上也不弹出"},
     {L"任务栏藏着时提醒新消息", L"程序闪烁时屏幕边亮起，迷你任务栏里的图标也变色"},
     {L"鼠标停在屏幕边上时弹出", L"任务栏藏着时，鼠标在迷你任务栏那条边上停一下"},
-    {L"显示正在播放的媒体", L"点封面弹出切歌和暂停"},
-    {L"显示输入法中英文", L"点一下切换中英文"},
-    {L"显示电量", L"没有电池时不显示"},
-    {L"显示时钟", nullptr},
-    {L"秒", nullptr},  // 时钟的这三项是“同时显示”那一排小胶囊，见 ClockPartsRow
+    {L"秒", nullptr},  // 时钟的这三项由 ClockPartsRow 排列
     {L"星期", nullptr},
     {L"日期", nullptr},
     {L"显示标题行", L"关掉时名字显示在面板上方"},
     {L"其它屏幕的任务栏照常显示", L"Edge、Chrome 这类程序最大化时还是一起藏"},
     {L"标出其它屏幕上的窗口", L"图标右上角显示屏幕编号"},
     {L"所有屏幕亮度一起调", nullptr},
-    {L"显示亮度调节", nullptr},
-    {L"胶囊", nullptr},  // 音量、亮度各一个小胶囊：胶囊样式，不然是细槽加圆滑块
-    {L"胶囊", nullptr},
-    {L"显示开始按钮", nullptr},  // 这两项只在底部和侧边一起、又是自由布局时有（可以放到另一条上）
-    {L"显示窗口", nullptr},
+    {L"音量调节使用胶囊样式", nullptr},
+    {L"亮度调节使用胶囊样式", nullptr},
 };
 
 // 滑块
@@ -164,7 +157,7 @@ const wchar_t* const kHotkeyModes[2] = {L"单按", L"长按"};  // 快捷键的 
 // 能点的东西
 enum Kind {
     kNoItem, kToggleRow, kSliderRow, kSegment, kHotkeyRow, kHotkeyClear, kHotkeyMode, kCheckNow, kChip, kAddChip, kClose,
-    kNav, kSwatch, kPreset, kAddPreset, kFile, kToggleChip, kScreenChip, kEditMini
+    kNav, kSection, kSwatch, kPreset, kAddPreset, kFile, kToggleChip, kScreenChip, kEditMini, kAppPage
 };
 struct Item {
     Kind kind = kNoItem;
@@ -175,8 +168,8 @@ struct Item {
 
 // 窗口里的各项值。改了马上存（见 ScheduleSave），只改用户在窗口里动过的项：在迷你任务栏或托盘菜单里改的设置不会被盖掉
 struct Values {
-    bool on[kToggleCount] = {};  // 底部、侧边各一份的那几个开关显示的是 seg[kSegSide] 那份，存的是 sides
-    ModuleSet sides[kSideCount];  // 只用里面显示哪些，顺序在迷你任务栏的编辑模式里排
+    bool on[kToggleCount] = {};  // 胶囊样式显示的是所选栏的值
+    ModuleSet sides[kSideCount];  // 只读取和编辑其中的胶囊样式
     int sideAlign[kSideCount - 1] = {kAlignSystem, kAlignSystem};
     int slider[kSliderCount] = {};
     int seg[kSegCount] = {};  // 位置、对齐两项是窗口里显示的（分屏设置时是设置窗口所在屏幕的），存的是下面三项
@@ -192,30 +185,19 @@ struct Values {
 };
 Values s_v, s_initial;
 
-// 底部、侧边各一份的开关
+// 各栏独立保存音量和亮度的样式
 struct SideToggle {
     int toggle;
     bool ModuleSet::*item;
 };
-const SideToggle kSideToggles[] = {{kTray, &ModuleSet::tray},
-                                   {kVolume, &ModuleSet::volume},
-                                   {kBright, &ModuleSet::brightness},
-                                   {kVolumeCapsule, &ModuleSet::volumeCapsule},
-                                   {kBrightCapsule, &ModuleSet::brightCapsule},
-                                   {kShowStart, &ModuleSet::start},
-                                   {kShowWindows, &ModuleSet::windows},
-                                   {kRadios, &ModuleSet::radios},
-                                   {kMedia, &ModuleSet::media},
-                                   {kIme, &ModuleSet::ime},
-                                   {kBattery, &ModuleSet::battery},
-                                   {kClock, &ModuleSet::clock}};
+const SideToggle kSideToggles[] = {{kVolumeCapsule, &ModuleSet::volumeCapsule}, {kBrightCapsule, &ModuleSet::brightCapsule}};
 const SideToggle* FindSideToggle(int toggle) {
     for (const SideToggle& t : kSideToggles)
         if (t.toggle == toggle) return &t;
     return nullptr;
 }
 
-// “迷你任务栏在”换到 side：开关显示那一份
+// 切换胶囊样式所对应的栏
 void ShowSide(int side) {
     s_v.seg[kSegSide] = side;
     for (const SideToggle& t : kSideToggles) {
@@ -307,6 +289,7 @@ HWND s_hwnd = nullptr;
 float s_scale = 1;
 int s_width = 0, s_height = 0;  // 窗口大小（含阴影）
 int s_page = kPageTaskbar;      // 现在显示哪一页（关了再开还停在这一页）
+int s_section[kPageCount] = {};  // 每个分类各自记住上次打开的子页
 POINT s_pos = {};
 RectF s_panel;  // 面板在窗口里的位置
 float s_radius = 0;
@@ -316,7 +299,7 @@ std::vector<RectF> s_cards;  // 每组的卡片
 struct Text {
     std::wstring text;
     RectF rect;
-    int style;  // 0 组标题，1 提示，2 标题，3 版本号，4 一行的名字，5 迷你任务栏现在的大小和长度（画的时候再读，拖边改了也跟着变）
+    int style;  // 0 组标题，1 提示，2 标题，3 版本号，4 行名，5 迷你栏实时尺寸，6 居中的页码
 };
 std::vector<Text> s_texts;
 struct SliderGeom {
@@ -424,17 +407,6 @@ float ToggleRow(int which, float x, float y, float w) {
     return h;
 }
 
-// 音量、亮度：开关左边一个“胶囊”小胶囊（开着时才有）。横着竖着跟着位置和编辑模式里拉的样子，这里只选样式
-float LevelRow(int which, int capsule, float x, float y, float w) {
-    float h = ToggleRow(which, x, y, w);
-    if (s_v.on[which]) {
-        float cw = MeasureWidth(Tr(kToggleText[capsule].label), Px(12.5f)) + Px(28), ch = Px(kChipH);
-        float cx = x + w - Px(kRowPad) - Px(40) - Px(12) - cw;
-        s_items.push_back({kToggleChip, capsule, RectF(cx, y + (h - ch) / 2, cw, ch)});
-    }
-    return h;
-}
-
 // 底部和侧边一起显示（设置窗口所在屏幕的位置）
 bool MultiBarNow() { return PopupBarCount(s_v.seg[kSegEdge]) > 1; }
 
@@ -510,7 +482,7 @@ float ClockPartsRow(float x, float y, float w) {
         total += widths[i] + gap;
     }
     float cx = x + w - Px(kRowPad) - total;
-    s_texts.push_back({Tr(L"同时显示"), RectF(x + Px(kRowPad), y, cx - x - Px(kRowPad) - Px(4), h), 4});
+    s_texts.push_back({Tr(L"时钟显示"), RectF(x + Px(kRowPad), y, cx - x - Px(kRowPad) - Px(4), h), 4});
     for (size_t i = 0; i < ARRAYSIZE(parts); ++i) {
         s_items.push_back({kToggleChip, parts[i], RectF(cx, y + (h - ch) / 2, widths[i], ch)});
         cx += widths[i] + gap;
@@ -522,8 +494,9 @@ float SliderRow(int which, float x, float y, float w);
 
 // 快捷键：左边名字和说明，右边一个框显示按键（设了的话框里右边有个小叉，点了清掉），框下面选单按还是长按。
 // 点这一行开始录。选了长按的话下面再加一条它自己的长按时长
-float HotkeyRow(int which, float x, float y, float w) {
-    float h = Px(80), bw = Px(130), bh = Px(28), mh = Px(26);
+template <int which>
+float HotkeyRow(float x, float y, float w) {
+    float h = Px(s_v.hold[which] ? 76.0f : 80.0f), bw = Px(130), bh = Px(28), mh = Px(26);
     s_items.push_back({kHotkeyRow, which, RectF(x, y, w, h)});
     RectF box(x + w - Px(kRowPad) - bw, y + Px(11), bw, bh);
     s_hotkeyBox[which] = box;
@@ -534,7 +507,7 @@ float HotkeyRow(int which, float x, float y, float w) {
     float ow = (bw - 2 * pad) / 2;
     for (int i = 0; i < 2; ++i)
         s_items.push_back({kHotkeyMode, which * kSegStride + i, RectF(track.X + pad + i * ow, track.Y + pad, ow, mh - 2 * pad)});
-    if (s_v.hold[which]) h = Px(76) + SliderRow(kPopupHoldMs + which, x, y + Px(76), w);
+    if (s_v.hold[which]) h += SliderRow(kPopupHoldMs + which, x, y + h, w);
     return h;
 }
 
@@ -543,7 +516,7 @@ struct ChipFlow {
     float left, right, cx, cy;
     ChipFlow(float x, float y, float w) : left(x + Px(kRowPad)), right(x + w - Px(kRowPad)), cx(left), cy(y + Px(12)) {}
     RectF Place(float chipW) {
-        if (cx + chipW > right && cx > left) {
+        if (cx + chipW > right + 0.5f && cx > left) {
             cx = left;
             cy += Px(kChipH) + Px(8);
         }
@@ -554,16 +527,34 @@ struct ChipFlow {
     float Bottom() const { return cy + Px(kChipH) + Px(8); }
 };
 
+constexpr int kAppsPerPage = 6;
+int s_appListPage = 0;
+
+int AppPageCount(size_t count) { return std::max(1, (static_cast<int>(count) + kAppsPerPage - 1) / kAppsPerPage); }
+
+float AppPager(float x, float y, float w, int page, int pages) {
+    if (pages <= 1) return y;
+    const float bw = Px(76), bh = Px(28), labelW = Px(56);
+    const float next = x + w - Px(kRowPad) - bw, prev = next - bw - labelW;
+    if (page > 0) s_items.push_back({kAppPage, -1, RectF(prev, y, bw, bh)});
+    s_texts.push_back({std::to_wstring(page + 1) + L" / " + std::to_wstring(pages), RectF(prev + bw, y, labelW, bh), 6});
+    if (page + 1 < pages) s_items.push_back({kAppPage, 1, RectF(next, y, bw, bh)});
+    return y + bh + Px(8);
+}
+
 // 名单：每个程序一个小胶囊（点一下去掉），最后是“添加程序”
 float ChipsRow(float x, float y, float w) {
     ChipFlow flow(x, y, w);
     const std::vector<std::wstring>& apps = ShownApps();
-    for (size_t i = 0; i < apps.size(); ++i) {
+    const int pages = AppPageCount(apps.size());
+    s_appListPage = std::clamp(s_appListPage, 0, pages - 1);
+    const int first = s_appListPage * kAppsPerPage;
+    for (int i = first; i < std::min(first + kAppsPerPage, static_cast<int>(apps.size())); ++i) {
         float chipW = MeasureWidth(apps[i], Px(12.5f)) + Px(12 + 6 + 14);
         s_items.push_back({kChip, static_cast<int>(i), flow.Place(chipW)});
     }
     s_items.push_back({kAddChip, 0, flow.Place(MeasureWidth(Tr(L"＋ 添加程序"), Px(12.5f)) + Px(24))});
-    float bottom = flow.Bottom();
+    float bottom = AppPager(x, flow.Bottom(), w, s_appListPage, pages);
     s_texts.push_back({Tr(L"也可以在迷你任务栏里右键运行中的程序来添加或去掉"),
                        RectF(x + Px(kRowPad), bottom, w - 2 * Px(kRowPad), Px(32)), 1});
     return bottom + Px(36) - y;
@@ -659,10 +650,27 @@ float ScreenChipsRow(float x, float y, float w) {
     return flow.Bottom() + Px(4) - y;
 }
 
-// 一页的内容，从 (x, y) 往下排，返回最后一组下面的位置
+float SectionTabs(int page, float x, float y) {
+    const auto& tabs = kSections[page];
+    if (tabs.empty()) return y;
+    const float h = Px(32);
+    float cx = x;
+    for (int i = 0; i < static_cast<int>(tabs.size()); ++i) {
+        const float w = std::max(Px(64), MeasureWidth(Tr(tabs[i]), Px(13.5f)) + Px(26));
+        s_items.push_back({kSection, i, RectF(cx, y, w, h)});
+        cx += w + Px(4);
+    }
+    s_rowLines.insert(s_rowLines.end(), {x, x + ColW(), y + h});
+    return y + h + Px(12);
+}
+
+// 只排当前子页，另外几页的控件不会进入命中测试和键盘焦点顺序。
 float BuildPage(int page, float x, float y) {
+    const int section = s_section[page];
+    y = SectionTabs(page, x, y);
     switch (page) {
         case kPageTaskbar: {
+            if (section == 1) return AddGroup(x, y, AppsTitle(), {ChipsRow});
             y = AddGroup(x, y, L"全屏",
                          {[](float x, float y, float w) { return ToggleRow(kAutoHide, x, y, w); },
                           [](float x, float y, float w) { return ToggleRow(kAlwaysHide, x, y, w); },
@@ -670,8 +678,7 @@ float BuildPage(int page, float x, float y) {
             // “小窗口留在上面”关着时收起“在所有窗口上面”
             std::vector<RowFn> floats = {[](float x, float y, float w) { return ToggleRow(kKeepFloats, x, y, w); }};
             if (s_v.on[kKeepFloats]) floats.push_back([](float x, float y, float w) { return ToggleRow(kPinTopmost, x, y, w); });
-            y = AddGroup(x, y, L"小窗口", floats);
-            return AddGroup(x, y, AppsTitle(), {ChipsRow});
+            return AddGroup(x, y, L"小窗口", floats);
         }
         case kPageMini: {
             // 长按 Win 关着时收起长按时长
@@ -682,33 +689,19 @@ float BuildPage(int page, float x, float y) {
             return AddGroup(x, y, L"显示", {[](float x, float y, float w) { return ToggleRow(kPinned, x, y, w); }});
         }
         case kPageControls: {
-            // 迷你任务栏在底部、侧边时各显示哪些：改的是现在的位置那一份，底部和侧边一起时先选改哪一条。
-            // 开始按钮、窗口只在两条一起、那条又是自由布局时能关（放到另一条上）。托盘图标关着时收起它的样式
-            std::vector<RowFn> shown;
-            shown.push_back([](float x, float y, float w) { return SegRow(kSegSide, x, y, w); });
-            if (MultiBarNow() && g_settings.modules[s_v.seg[kSegSide]].free) {
-                shown.push_back([](float x, float y, float w) { return ToggleRow(kShowStart, x, y, w); });
-                shown.push_back([](float x, float y, float w) { return ToggleRow(kShowWindows, x, y, w); });
-            }
-            shown.push_back([](float x, float y, float w) { return ToggleRow(kTray, x, y, w); });
-            if (s_v.on[kTray]) shown.push_back([](float x, float y, float w) { return SegRow(kSegTray, x, y, w); });
-            shown.push_back([](float x, float y, float w) { return LevelRow(kVolume, kVolumeCapsule, x, y, w); });
-            shown.push_back([](float x, float y, float w) { return LevelRow(kBright, kBrightCapsule, x, y, w); });
-            shown.push_back([](float x, float y, float w) { return ToggleRow(kRadios, x, y, w); });
-            shown.push_back([](float x, float y, float w) { return ToggleRow(kMedia, x, y, w); });
-            shown.push_back([](float x, float y, float w) { return ToggleRow(kIme, x, y, w); });
-            shown.push_back([](float x, float y, float w) { return ToggleRow(kBattery, x, y, w); });
-            y = AddGroup(x, y, L"显示", shown);
-            // 时钟关着时收起它的选项
-            std::vector<RowFn> clock = {[](float x, float y, float w) { return ToggleRow(kClock, x, y, w); }};
-            if (s_v.on[kClock]) clock.push_back(ClockPartsRow);
-            return AddGroup(x, y, L"时钟", clock);
+            y = AddGroup(x, y, L"系统控制",
+                         {[](float x, float y, float w) { return SegRow(kSegSide, x, y, w); },
+                          [](float x, float y, float w) { return ToggleRow(kVolumeCapsule, x, y, w); },
+                          [](float x, float y, float w) { return ToggleRow(kBrightCapsule, x, y, w); }});
+            return AddGroup(x, y, nullptr,
+                            {[](float x, float y, float w) { return SegRow(kSegTray, x, y, w); }, ClockPartsRow});
         }
         case kPageSize: {
-            y = AddGroup(x, y, L"大小",
-                         {SizeRow, EditRow, [](float x, float y, float w) { return SliderRow(kIconSize, x, y, w); },
-                          [](float x, float y, float w) { return SliderRow(kIconGap, x, y, w); },
-                          [](float x, float y, float w) { return ToggleRow(kShowTitle, x, y, w); }});
+            if (section == 0)
+                return AddGroup(x, y, nullptr,
+                                {SizeRow, EditRow, [](float x, float y, float w) { return SliderRow(kIconSize, x, y, w); },
+                                 [](float x, float y, float w) { return SliderRow(kIconGap, x, y, w); },
+                                 [](float x, float y, float w) { return ToggleRow(kShowTitle, x, y, w); }});
             std::vector<RowFn> place;
             if (MultiScreen() || s_v.on[kPerScreen])
                 place.push_back([](float x, float y, float w) { return ToggleRow(kPerScreen, x, y, w); });
@@ -721,7 +714,7 @@ float BuildPage(int page, float x, float y) {
             if (PopupHasEdge(s_v.seg[kSegEdge], kEdgeRight))
                 place.push_back([](float x, float y, float w) { return SegRow(kSegAlignRight, x, y, w); });
             if (s_v.on[kPerScreen]) place.push_back(ScreenRow);
-            return AddGroup(x, y, L"位置", place);
+            return AddGroup(x, y, nullptr, place);
         }
         case kPageScreens: {
             y = AddGroup(x, y, L"任务栏",
@@ -735,11 +728,12 @@ float BuildPage(int page, float x, float y) {
             return AddGroup(x, y, L"迷你任务栏", mini);
         }
         case kPageLook: {
-            y = AddGroup(x, y, L"界面",
-                         {[](float x, float y, float w) { return SegRow(kSegStyle, x, y, w); },
-                          [](float x, float y, float w) { return SegRow(kSegTheme, x, y, w); },
-                          [](float x, float y, float w) { return SegRow(kSegAccent, x, y, w); },
-                          [](float x, float y, float w) { return SegRow(kSegLang, x, y, w); }});
+            if (section == 0)
+                return AddGroup(x, y, nullptr,
+                                {[](float x, float y, float w) { return SegRow(kSegStyle, x, y, w); },
+                                 [](float x, float y, float w) { return SegRow(kSegTheme, x, y, w); },
+                                 [](float x, float y, float w) { return SegRow(kSegAccent, x, y, w); },
+                                 [](float x, float y, float w) { return SegRow(kSegLang, x, y, w); }});
             std::vector<RowFn> mini = {[](float x, float y, float w) { return SegRow(kSegTint, x, y, w); }};
             if (PopupHasEdge(s_v.seg[kSegEdge], kEdgeBottom))
                 mini.push_back([](float x, float y, float w) { return SliderRow(kRadius, x, y, w); });
@@ -749,22 +743,17 @@ float BuildPage(int page, float x, float y) {
                 mini.push_back([](float x, float y, float w) { return SliderRow(kRadiusRight, x, y, w); });
             if (s_v.seg[kSegStyle] == kGlassLiquid)  // 只有液态玻璃能调透明度
                 mini.push_back([](float x, float y, float w) { return SliderRow(kGlassAlpha, x, y, w); });
-            return AddGroup(x, y, L"迷你任务栏", mini);
+            return AddGroup(x, y, nullptr, mini);
         }
         case kPagePresets:
             y = AddGroup(x, y, L"外观方案", {PresetsRow});
             return AddGroup(x, y, L"备份", {FileRow});
-        case kPageHotkeys:
-            return AddGroup(x, y, nullptr,
-                            {[](float x, float y, float w) { return HotkeyRow(kHotkeySettings, x, y, w); },
-                             [](float x, float y, float w) { return HotkeyRow(kHotkeyPopup, x, y, w); },
-                             [](float x, float y, float w) { return HotkeyRow(kHotkeyBottom, x, y, w); },
-                             [](float x, float y, float w) { return HotkeyRow(kHotkeyLeft, x, y, w); },
-                             [](float x, float y, float w) { return HotkeyRow(kHotkeyRight, x, y, w); },
-                             [](float x, float y, float w) { return HotkeyRow(kHotkeySide, x, y, w); },
-                             [](float x, float y, float w) { return HotkeyRow(kHotkeyPin, x, y, w); },
-                             [](float x, float y, float w) { return HotkeyRow(kHotkeyMove, x, y, w); },
-                             [](float x, float y, float w) { return HotkeyRow(kHotkeyNextScreen, x, y, w); }});
+        case kPageHotkeys: {
+            static const std::vector<RowFn> groups[] = {{HotkeyRow<kHotkeySettings>, HotkeyRow<kHotkeyPopup>, HotkeyRow<kHotkeySide>},
+                                                        {HotkeyRow<kHotkeyBottom>, HotkeyRow<kHotkeyLeft>, HotkeyRow<kHotkeyRight>},
+                                                        {HotkeyRow<kHotkeyPin>, HotkeyRow<kHotkeyMove>, HotkeyRow<kHotkeyNextScreen>}};
+            return AddGroup(x, y, nullptr, groups[section]);
+        }
         default:
             return AddGroup(x, y, nullptr,
                             {[](float x, float y, float w) { return ToggleRow(kAutoStart, x, y, w); },
@@ -795,18 +784,7 @@ void BuildLayout() {
         s_items.push_back({kNav, i, RectF(navX, top + i * navStep, navW, Px(kNavItemH))});
     float navBottom = top + kPageCount * navStep - Px(4);
 
-    // 右边是选中的那一页。窗口高度按最高的一页算，换页时大小不变：别的页先排一遍量出高度再扔掉
-    float pageBottom = top;
-    for (int p = 0; p < kPageCount; ++p) {
-        if (p == s_page) continue;
-        size_t items = s_items.size(), cards = s_cards.size(), texts = s_texts.size(), lines = s_rowLines.size();
-        pageBottom = std::max(pageBottom, BuildPage(p, contentX, top));
-        s_items.erase(s_items.begin() + items, s_items.end());
-        s_cards.erase(s_cards.begin() + cards, s_cards.end());
-        s_texts.erase(s_texts.begin() + texts, s_texts.end());
-        s_rowLines.erase(s_rowLines.begin() + lines, s_rowLines.end());
-    }
-    pageBottom = std::max(pageBottom, BuildPage(s_page, contentX, top));
+    float pageBottom = BuildPage(s_page, contentX, top);
 
     // “立即检查”放在“自动检查更新”那一行的开关左边
     for (const Item& it : s_items)
@@ -818,9 +796,9 @@ void BuildLayout() {
             break;
         }
 
-    // 版本号在导航下面，和右边最后一组的底边对齐
+    // 版本号在导航栏底部，短页面也保持同一窗口大小
     float versionH = Px(20);
-    float contentBottom = std::max(navBottom + Px(16) + versionH, pageBottom - Px(kGroupGap));
+    float contentBottom = std::max({top + Px(kContentH), navBottom + Px(16) + versionH, pageBottom - Px(kGroupGap)});
     const char* version = TP_VERSION_STR;
     s_texts.push_back({std::wstring(Tr(L"版本")) + L" " + std::wstring(version, version + strlen(version)),
                        RectF(navX + Px(4), contentBottom - versionH, navW, versionH), 3});
@@ -831,20 +809,28 @@ void BuildLayout() {
     s_height = static_cast<int>(std::ceil(panelH + 2 * margin));
 }
 
-// 按显示器缩放算布局；放不下就整体缩小一点
-void LayoutFor(HMONITOR monitor) {
-    MONITORINFO mi = {sizeof(mi)};
-    GetMonitorInfoW(monitor, &mi);
-    const RECT& work = mi.rcWork;
-    float base = MonitorScale(monitor);
-    s_scale = base;
+void FitSettings(float scale, int workW, int workH) {
+    s_scale = scale;
     BuildLayout();
-    float fit = std::min(static_cast<float>(work.right - work.left) / s_width,
-                         static_cast<float>(work.bottom - work.top) / s_height);
-    if (fit < 1) {
-        s_scale = base * std::max(0.6f, fit);
+    if (workW <= 1 || workH <= 1) return;
+    // 字形宽度和换行按物理像素取整，第一次缩放后必要时再校正。
+    for (int pass = 0; pass < 2 && (s_width > workW || s_height > workH); ++pass) {
+        s_scale *= std::min((workW - 1.0f) / s_width, (workH - 1.0f) / s_height);
         BuildLayout();
     }
+}
+
+RECT LayoutFor(HMONITOR monitor) {
+    MONITORINFO mi = {sizeof(mi)};
+    GetMonitorInfoW(monitor, &mi);
+    FitSettings(MonitorScale(monitor), mi.rcWork.right - mi.rcWork.left, mi.rcWork.bottom - mi.rcWork.top);
+    return mi.rcWork;
+}
+
+POINT PositionInWorkArea(POINT pos, const RECT& work) {
+    if (IsRectEmpty(&work)) return pos;
+    return {std::clamp(pos.x, work.left, std::max(work.left, work.right - s_width)),
+            std::clamp(pos.y, work.top, std::max(work.top, work.bottom - s_height))};
 }
 
 const Item* FindItem(const Item& key) {
@@ -936,9 +922,6 @@ void DrawToggleRow(Graphics& g, const Item& it) {
     float textW = r.Width - 2 * Px(kRowPad) - Px(50);
     if (it.index == kUpdates)
         if (const Item* check = FindItem({kCheckNow, 0})) textW = check->rect.X - r.X - Px(kRowPad) - Px(6);
-    if (it.index == kVolume || it.index == kBright)  // 别压到“胶囊”
-        if (const Item* chip = FindItem({kToggleChip, it.index == kVolume ? kVolumeCapsule : kBrightCapsule}))
-            textW = chip->rect.X - r.X - Px(kRowPad) - Px(6);
     if (t.sub) {
         float x = r.X + Px(kRowPad);
         DrawText(g, Tr(t.label), Px(13.5f), FontStyleRegular, RectF(x, r.Y + Px(8), textW, Px(20)), pal.text);
@@ -1105,12 +1088,18 @@ void DrawChip(Graphics& g, const Item& it) {
         return;
     }
     if (it.kind == kToggleChip || it.kind == kScreenChip) {
-        bool screen = it.kind == kScreenChip;
-        bool on = screen ? ScreenHides(s_screenChips[it.index].first) : s_v.on[it.index];
+        bool on;
+        std::wstring label;
+        if (it.kind == kScreenChip) {
+            on = ScreenHides(s_screenChips[it.index].first);
+            label = s_screenChips[it.index].second;
+        } else {
+            on = s_v.on[it.index];
+            label = Tr(kToggleText[it.index].label);
+        }
         if (on) FillRound(g, r, r.Height / 2, hot ? Mix(pal.accent, Color(255, 255, 255, 255), 0.15f) : pal.accent);
         else DrawCard(g, r, r.Height / 2, hot ? pal.buttonHot : pal.button, pal.cardRim);
-        DrawText(g, screen ? s_screenChips[it.index].second : Tr(kToggleText[it.index].label), Px(12.5f), FontStyleRegular, r,
-                 on ? pal.onAccent : pal.text, StringAlignmentCenter);
+        DrawText(g, label, Px(12.5f), FontStyleRegular, r, on ? pal.onAccent : pal.text, StringAlignmentCenter);
         return;
     }
     DrawCard(g, r, r.Height / 2, hot ? pal.buttonHot : pal.button, pal.cardRim);
@@ -1154,6 +1143,16 @@ void DrawNav(Graphics& g, const Item& it) {
              selected ? pal.text : pal.subtle);
 }
 
+void DrawSection(Graphics& g, const Item& it) {
+    const Palette& pal = Colors();
+    const RectF& r = it.rect;
+    const bool selected = it.index == s_section[s_page];
+    if (s_hover == it || s_press == it) FillRound(g, r, Px(7), pal.hover);
+    DrawText(g, Tr(kSections[s_page][it.index]), Px(13.5f), selected ? FontStyleBold : FontStyleRegular, r,
+             selected ? pal.text : pal.subtle, StringAlignmentCenter);
+    if (selected) FillRound(g, RectF(r.X + Px(9), r.GetBottom() - Px(2), r.Width - Px(18), Px(3)), Px(1.5f), pal.accent);
+}
+
 void DrawButton(Graphics& g, const Item& it) {
     const Palette& pal = Colors();
     const RectF& r = it.rect;
@@ -1173,9 +1172,9 @@ void DrawButton(Graphics& g, const Item& it) {
         DrawText(g, Tr(L"立即检查"), Px(12.5f), FontStyleRegular, r, pal.accent, StringAlignmentCenter);
         return;
     }
-    // 导入、导出、编辑迷你任务栏
     DrawCard(g, r, r.Height / 2, hot ? pal.buttonHot : pal.button, pal.cardRim);
     const wchar_t* label = it.kind == kEditMini ? L"编辑" : it.index ? L"导出…" : L"导入…";
+    if (it.kind == kAppPage) label = it.index < 0 ? L"上一页" : L"下一页";
     DrawText(g, Tr(label), Px(12.5f), FontStyleRegular, r, pal.text, StringAlignmentCenter);
 }
 
@@ -1193,6 +1192,7 @@ void DrawContent(Graphics& g) {
                 break;
             case 2: DrawText(g, t.text, Px(17), FontStyleBold, t.rect, pal.text); break;
             case 4: DrawText(g, t.text, Px(13.5f), FontStyleRegular, t.rect, pal.text); break;
+            case 6: DrawText(g, t.text, Px(12), FontStyleRegular, t.rect, pal.subtle, StringAlignmentCenter); break;
             case 5: {
                 const wchar_t* const edgeNames[] = {L"底部", L"左侧", L"右侧"};
                 const Settings& st = g_settings;
@@ -1224,6 +1224,7 @@ void DrawContent(Graphics& g) {
             case kScreenChip: DrawChip(g, it); break;
             case kSwatch: DrawSwatch(g, it); break;
             case kNav: DrawNav(g, it); break;
+            case kSection: DrawSection(g, it); break;
             default: DrawButton(g, it); break;
         }
     }
@@ -1535,23 +1536,21 @@ void ApplyLook() {
 
 // 布局变了（名单增删、换了显示器）：上边缘不动，大小跟着变，背景重新截
 void Relayout(bool keepTop) {
+    if (!s_hwnd) return;
     if (IsIconic(s_hwnd)) {  // 最小化着时窗口不在屏幕上，挪它、截背景都不对
         s_layoutLater = true;
         return;
     }
     int oldW = s_width, oldH = s_height;
     POINT center = {s_pos.x + s_width / 2, s_pos.y + s_height / 2};
-    LayoutFor(MonitorFromWindow(s_hwnd, MONITOR_DEFAULTTONEAREST));  // 变高了也要缩到屏幕放得下
+    const RECT work = LayoutFor(MonitorFromWindow(s_hwnd, MONITOR_DEFAULTTONEAREST));
     if (s_width == oldW && s_height == oldH) {
         Render();
         return;
     }
     s_pos.x = center.x - s_width / 2;
     if (!keepTop) s_pos.y = center.y - s_height / 2;
-    // 别跑出屏幕下边
-    MONITORINFO mi = {sizeof(mi)};
-    GetMonitorInfoW(MonitorFromWindow(s_hwnd, MONITOR_DEFAULTTONEAREST), &mi);
-    if (s_pos.y + s_height > mi.rcWork.bottom) s_pos.y = std::max<LONG>(mi.rcWork.top, mi.rcWork.bottom - s_height);
+    if (!s_winDrag) s_pos = PositionInWorkArea(s_pos, work);
     SetWindowPos(s_hwnd, nullptr, s_pos.x, s_pos.y, s_width, s_height, SWP_NOZORDER | SWP_NOACTIVATE);
     CaptureBehind();
     Render();
@@ -1628,15 +1627,15 @@ void AnimateKnobs() {
 void SetToggle(int which, bool on) {
     if (s_v.on[which] == on) return;
     s_v.on[which] = on;
+    if (which == kAutoHide) s_appListPage = 0;
     if (const SideToggle* t = FindSideToggle(which)) s_v.sides[s_v.seg[kSegSide]].*t->item = on;
     s_knobFrom[which] = s_knob[which];
     s_knobStart[which] = NowMs();
     StartAnimation();
     // 跟着收起 / 放出来的行；“最大化或全屏时隐藏任务栏”换的是下面那个名单
-    if (which == kAutoHide || which == kKeepFloats || which == kLongPress || which == kClock || which == kTray ||
-        which == kVolume || which == kBright)
+    if (which == kAutoHide || which == kKeepFloats || which == kLongPress)
         Relayout(true);
-    // 显示哪些、时钟显示什么：弹出来看看
+    // 预览标题、胶囊样式和时钟内容。
     if (which == kShowTitle || FindSideToggle(which) || which == kClockSeconds || which == kClockWeekday ||
         which == kClockDate)
         PreviewPopup(false);
@@ -1652,16 +1651,20 @@ void EndCapture();
 bool PreviewsPopup(int which);
 void PreviewPopup(bool hold);
 
-// 换一页（窗口大小不变）。焦点跟到导航上新的这一项
-void SetPage(int page) {
+// 离开一页先结束该页的输入，键盘焦点跟到对应的导航或子页标签。
+void SetPage(int page, std::optional<int> section = std::nullopt) {
     page = (page % kPageCount + kPageCount) % kPageCount;
-    if (page == s_page) return;
+    int last = std::max(0, static_cast<int>(kSections[page].size()) - 1);
+    int next = std::clamp(section.value_or(s_section[page]), 0, last);
+    if (page == s_page && next == s_section[page]) return;
     EndCapture();
     if (PreviewsPopup(s_drag)) PreviewPopup(false);  // 拖着滑块换页：预览过一会儿照常收起
     s_page = page;
+    s_section[page] = next;
     s_hover = s_press = {};
     s_drag = -1;
-    s_focus = {kNav, page, {}};
+    if (s_hwnd && GetCapture() == s_hwnd) ReleaseCapture();
+    s_focus = section ? Item{kSection, next, {}} : Item{kNav, page, {}};
     Relayout(true);
 }
 
@@ -1694,7 +1697,7 @@ PopupLook DraftLook() {
     look.customAccent = s_v.seg[kSegAccent] == 1;
     look.accent = s_v.accent;
     for (int side = 0; side < kSideCount; ++side) {
-        look.modules[side] = g_settings.modules[side];  // 顺序在编辑模式里排，窗口里只改显示哪些
+        look.modules[side] = g_settings.modules[side];
         for (const SideToggle& t : kSideToggles) look.modules[side].*t.item = s_v.sides[side].*t.item;
     }
     look.clockSeconds = s_v.on[kClockSeconds];
@@ -1872,6 +1875,7 @@ void AddExclude(const std::wstring& path) {
     std::vector<std::wstring>& apps = ShownApps();
     if (name.empty() || std::find(apps.begin(), apps.end(), name) != apps.end()) return;
     apps.push_back(name);
+    s_appListPage = AppPageCount(apps.size()) - 1;
     Relayout(true);
 }
 
@@ -2219,7 +2223,7 @@ void ImportFile() {
     std::wstring path = BrowseSettingsFile(false);
     if (path.empty() || !s_hwnd) return;
     if (!ImportSettings(path)) {
-        s_fileNote = Tr(L"导入失败：不是 TaskbarPopup 的设置文件");
+        s_fileNote = Tr(L"导入失败，请检查设置文件和写入权限");
         Relayout(true);
         return;
     }
@@ -2319,7 +2323,7 @@ bool Apply() {
     return appliedDefaults;
 }
 
-void Activate(const Item& it) {
+void Activate(Item it) {
     // 快捷键那一行下面的提示（为什么不行）点了别处就去掉
     for (int i = 0; i < kHotkeyCount; ++i) {
         bool sameRow = ((it.kind == kHotkeyRow || it.kind == kHotkeyClear) && it.index == i) ||
@@ -2392,7 +2396,15 @@ void Activate(const Item& it) {
             Popup_Edit();
             return;
         case kNav: SetPage(it.index); return;
+        case kSection: SetPage(s_page, it.index); return;
         case kChip: RemoveExclude(it.index); return;
+        case kAppPage:
+            s_appListPage += it.index;
+            s_hover = s_press = {};
+            s_focus = it;
+            Relayout(true);
+            if (!FindItem(it)) s_focus = {it.kind, -it.index, {}};
+            break;
         case kScreenChip: {
             const std::wstring& key = s_screenChips[it.index].first;
             if (key.empty()) break;  // 认不出这块屏幕
@@ -2411,7 +2423,8 @@ void Activate(const Item& it) {
 std::vector<Item> FocusOrder() {
     std::vector<Item> list;
     for (const Item& it : s_items)
-        if (it.kind != kClose && it.kind != kHotkeyClear && Enabled(it)) list.push_back(it);
+        if (it.kind != kClose && it.kind != kHotkeyClear && (it.kind != kSection || it.index == s_section[s_page]) && Enabled(it))
+            list.push_back(it);
     // “立即检查”排在“自动检查更新”后面
     auto check = std::find_if(list.begin(), list.end(), [](const Item& i) { return i.kind == kCheckNow; });
     auto isUpdates = [](const Item& i) { return i.kind == kToggleRow && i.index == kUpdates; };
@@ -2445,9 +2458,19 @@ void OnKey(WPARAM vk) {
             return;
         case VK_UP: MoveFocus(-1); return;
         case VK_DOWN: MoveFocus(1); return;
+        case VK_PRIOR:
+        case VK_NEXT:
+            if (!kSections[s_page].empty()) {
+                s_showFocus = true;
+                SetPage(s_page, s_section[s_page] + (vk == VK_NEXT ? 1 : -1));
+            }
+            return;
         case VK_LEFT:
         case VK_RIGHT:
-            if (f && f->kind == kSliderRow) {
+            if (f && f->kind == kSection) {
+                s_showFocus = true;
+                SetPage(s_page, s_section[s_page] + (vk == VK_RIGHT ? 1 : -1));
+            } else if (f && f->kind == kSliderRow) {
                 NudgeSlider(f->index, vk == VK_RIGHT ? 1 : -1);
                 s_showFocus = true;
                 Render();
@@ -2731,12 +2754,12 @@ LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
             s_pos = {suggested->left, suggested->top};
             float oldScale = s_scale;
-            LayoutFor(MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST));
+            const RECT work = LayoutFor(MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST));
             if (s_winDrag && oldScale > 0) {  // 拖着标题栏换了缩放：鼠标还抓着窗口上同一处
                 float k = s_scale / oldScale;
                 s_dragOffset = {static_cast<LONG>(std::lround(s_dragOffset.x * k)),
                                 static_cast<LONG>(std::lround(s_dragOffset.y * k))};
-            }
+            } else s_pos = PositionInWorkArea(s_pos, work);
             SetWindowPos(hwnd, nullptr, s_pos.x, s_pos.y, s_width, s_height, SWP_NOZORDER | SWP_NOACTIVATE);
             CaptureBehind();
             Render();
@@ -2797,9 +2820,7 @@ void SettingsDialog_DisplayChanged() {
     if (!FindItem(s_focus)) s_focus = {};  // 比如拔掉的那块屏幕的小胶囊
     MONITORINFO mi = {sizeof(mi)};
     GetMonitorInfoW(monitor, &mi);
-    const RECT& work = mi.rcWork;
-    POINT pos = {std::clamp<LONG>(s_pos.x, work.left, std::max(work.left, work.right - s_width)),
-                 std::clamp<LONG>(s_pos.y, work.top, std::max(work.top, work.bottom - s_height))};
+    POINT pos = PositionInWorkArea(s_pos, mi.rcWork);
     if (pos.x != s_pos.x || pos.y != s_pos.y) {
         s_pos = pos;
         SetWindowPos(s_hwnd, nullptr, s_pos.x, s_pos.y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -2856,10 +2877,7 @@ void SettingsDialog_Show() {
     ShowPlace();
     ShowSide(ModuleSideOf(s_v.seg[kSegEdge]));  // 先显示现在弹的那条边的
     for (int i = 0; i < kToggleCount; ++i) s_knob[i] = s_v.on[i] ? 1.0f : 0.0f;
-    LayoutFor(mon);
-    MONITORINFO mi = {sizeof(mi)};
-    GetMonitorInfoW(mon, &mi);
-    const RECT& work = mi.rcWork;
+    const RECT work = LayoutFor(mon);
     s_pos = {work.left + (work.right - work.left - s_width) / 2, work.top + (work.bottom - work.top - s_height) / 2};
 
     s_hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, kClassName, Tr(L"TaskbarPopup 设置"),

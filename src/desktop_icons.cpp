@@ -122,11 +122,6 @@ bool DesktopView(Ref<IFolderView>& view) {
 // 藏起图标时也记在设置文件里：被强行结束的话，下次启动时显示回来
 bool SavedHidden() { return GetPrivateProfileIntW(L"State", L"DesktopIconsHidden", 0, SettingsFile().c_str()) != 0; }
 
-void SaveHidden(bool hidden) {
-    EnsureUnicodeIni();
-    WritePrivateProfileStringW(L"State", L"DesktopIconsHidden", hidden ? L"1" : nullptr, SettingsFile().c_str());
-}
-
 // 桌面上放图标的那个列表窗口
 HWND IconList(IFolderView* view) {
     Ref<IShellView> shellView;
@@ -449,7 +444,7 @@ bool WillHide(HWND list) {
 void HideIcons() {
     HWND list = s_savedList;
     if (s_quit || s_hiddenList || !IsWindow(list) || !WillHide(list)) return;
-    SaveHidden(true);  // 先记下再藏，藏的这一刻被强行结束也能找回来
+    SetDesktopIconsHiddenFlag(true);  // 先记下再藏，藏的这一刻被强行结束也能找回来
     s_hiddenRect = s_savedListRect;
     s_hiddenNow = list;
     ShowWindow(list, SW_HIDE);
@@ -706,7 +701,7 @@ void ShowIcons(bool atSaved = true) {
     if (IsWindow(list)) ShowWindow(list, SW_SHOWNA);
     s_hiddenList = nullptr;
     s_hiddenNow = nullptr;
-    SaveHidden(false);
+    SetDesktopIconsHiddenFlag(false);
     if (s_coverShown) {
         double start = NowMs();
         WaitPainted(list);
@@ -735,7 +730,7 @@ void Recover() {
         ShowWindow(list, SW_SHOWNA);
         Log(L"上次藏起的桌面图标没显示回来，现在显示");
     }
-    SaveHidden(false);
+    SetDesktopIconsHiddenFlag(false);
 }
 
 void Clear() {

@@ -57,6 +57,7 @@ constexpr UINT_PTR kTimerTrayMenu = 8;  // 右键了托盘图标：看系统托�
 constexpr UINT kTrayWatchMs = 100;
 constexpr DWORD kTrayIdleMs = 400;      // 点完以后等程序的菜单出来的时间
 constexpr DWORD kTrayBusyMaxMs = 5000;  // 在系统托盘里找、点最多等这么久
+constexpr DWORD kTrayDragHoldMs = 200;
 constexpr UINT_PTR kTimerEdge = 9;      // 鼠标停在屏幕边上弹出：看鼠标在不在边上
 constexpr UINT kEdgeWatchMs = 80;
 constexpr DWORD kEdgeDwellMs = 350;     // 在边上停这么久才弹
@@ -258,7 +259,7 @@ struct EditSession {
     std::vector<EditLayout> undo;
 };
 std::optional<EditSession> s_editSession;
-bool s_ignoreEditMouseUp = false;  // 拖动取消后，松开左键不触发普通点击
+bool s_ignoreLeftUp = false;  // 拖动取消后，松开左键不触发普通点击
 
 bool s_editing = false;
 enum ResizeEdge { kResizeLeft = 1, kResizeTop = 2, kResizeRight = 4, kResizeBottom = 8 };
@@ -384,6 +385,17 @@ DWORD s_trayModeAt = 0;
 DWORD s_trayIdleAt = 0;        // 点完了、看不到菜单的时间；0 = 还在点或者菜单开着
 int s_trayHot = -1;            // 右键的那一格，菜单开着时一直亮着
 bool s_trayRefocused = false;  // 菜单关了以后已经试过把前台拿回来
+enum class TrayPressPhase { Pressed, Dragging, Cancelled };
+struct TrayPress {
+    int index = -1;
+    POINT origin{};
+    DWORD time = 0;
+    int distance = 0;
+    TrayPressPhase phase = TrayPressPhase::Pressed;
+    bool outside = false;
+    bool hasDragImage = false;
+};
+TrayPress s_trayPress;
 
 // Wi-Fi 和蓝牙开关（弹出时按设置定下来；这台电脑上没有的不显示）
 int s_radioCount = 0;              // 这次显示几个按钮
@@ -1866,6 +1878,8 @@ void ApplyFreeLayout(Layout& L) {
 // 鼠标所指的托盘格子的标题；堆叠又不止一页时带上第几页
 std::wstring TrayTitle(int i) {
     std::wstring name = i >= 0 && i < TrayCells() ? s_tray[i].name : L"";
+    if (!name.empty() && s_tray[i].ordinal)
+        name += L" (" + std::to_wstring(s_tray[i].ordinal) + L")";
     if (TrayPages() <= 1) return name;
     if (name.empty()) return TrF(L"第 %d/%d 页", s_trayPage + 1, TrayPages());
     return TrF(L"%ls（第 %d/%d 页）", name.c_str(), s_trayPage + 1, TrayPages());
@@ -2532,6 +2546,13 @@ void DrawTrayIcon(Graphics& g, const TrayApp& app, const RectF& r) {
     g.Restore(state);
 }
 
+RectF TrayGlyphRect(int i) {
+    const RectF cell = TrayCellRect(i);
+    const float icon = (s_trayStyle == kTrayRow ? s_L.tile / 2 : s_L.tile / 3) * GlyphK();
+    const float size = std::min(icon, std::min(cell.Width, cell.Height) - Px(2));
+    return RectF(cell.X + (cell.Width - size) / 2, cell.Y + (cell.Height - size) / 2, size, size);
+}
+
 // 托盘图标。一行大图标放不下时两头画个小三角，表示那边还有（滚轮滚着看）；
 // 堆叠时只画当前这一页，垫一块淡淡的底，不止一页时底边画几个小点表示第几页，翻页时新一页从旁边滑进来
 void DrawTray(Graphics& g) {
@@ -2558,11 +2579,10 @@ void DrawTray(Graphics& g) {
         r.Inflate(-Px(1), -Px(1));
         FillRound(g, r, row ? Px(10) : Px(6), pal.pillTop);
     }
-    float icon = (row ? s_L.tile / 2 : s_L.tile / 3) * GlyphK();
     auto drawIcon = [&](int i, float dx) {
-        RectF r = TrayCellRect(i);
-        float size = std::min(icon, std::min(r.Width, r.Height) - Px(2));
-        RectF iconRect(r.X + dx + (r.Width - size) / 2, r.Y + (r.Height - size) / 2, size, size);
+        if (s_trayPress.hasDragImage && s_trayPress.index == i) return;
+        RectF iconRect = TrayGlyphRect(i);
+        iconRect.X += dx;
         if (s_tray[i].icon || s_tray[i].iconLarge) DrawTrayIcon(g, s_tray[i], iconRect);
         else FillRound(g, iconRect, Px(3), pal.separator);
     };
@@ -2719,6 +2739,8 @@ const wchar_t* EdgeLabel(int edge) {
 std::wstring PanelTitle() {
     int shown = s_hover >= 0 ? s_hover : s_sel;
     if (s_editing) return TrF(L"%ls · %ls", EdgeLabel(s_edge), EditText().c_str());
+    if (s_trayPress.phase == TrayPressPhase::Dragging)
+        return Tr(s_trayPress.outside ? L"松手隐藏 · Ctrl+Z 撤销" : L"拖出面板可隐藏");
     if (s_drag != kNone) return SliderText(SliderOf(s_drag));
     if (s_hoverControl != kNone) return SliderText(SliderOf(s_hoverControl));
     if (s_hoverRadio >= 0) return RadioText(s_radioIds[s_hoverRadio]);
@@ -3017,7 +3039,7 @@ HWND LiveWindow(const Tile& item) {
 }
 
 bool ThumbAllowed() {
-    return s_open && !s_preview && s_anim == Anim::None && s_drag == kNone && !s_editing && !s_menuOpen &&
+    return s_open && !s_preview && s_anim == Anim::None && s_drag == kNone && s_trayPress.index < 0 && !s_editing && !s_menuOpen &&
            !s_startMode && s_trayHot < 0;
 }
 
@@ -3262,11 +3284,13 @@ void Render(float slide, BYTE alpha) {
 }
 
 // ---- 玻璃后面的背景实时刷新 ----
-// 和设置窗口一样：截图时排除本窗口，后台线程一遍遍截后面的屏幕，变了就换上重画；一直没变就关掉排除（截图、录屏
-// 能看到迷你任务栏），隔一会儿再看。系统不支持排除（Win10 2004 以前）或者排除不管用时，背景停在弹出时截的。
+// 每条栏单独确认截到的是背后的画面。排除暂时失效时试普通桌面截图，稍后还能重新校验。
 // 设置里的预览、开始菜单模式、弹出 / 收起动画中、拖边拖面板时不刷新
 
-int s_excludeWorks = 0;         // 0 = 还不知道，1 = 管用，-1 = 不管用（两条共用）
+enum class LiveCaptureMode { Unchecked, WithLayered, WithoutLayered };
+LiveCaptureMode s_liveMode = LiveCaptureMode::Unchecked;
+bool s_liveUsedAffinity = false;  // 校验这条截图路径时是否打开了窗口排除
+bool s_captureRetryLogged = false;
 bool s_excluded = false;        // 现在截图时排除着本窗口
 double s_excludedAt = 0;        // 什么时候打开的排除
 int s_still = 0;                // 背景连续几次没变
@@ -3280,57 +3304,81 @@ bool SetExclude(bool on) {
         s_excluded = false;
         return true;
     }
-    if (s_excludeWorks < 0) return false;
-    // Win10 2004（19041）以前没有这个功能：调用照样成功，却当成 WDA_MONITOR，截到的本窗口是一块黑的
-    if (DWORD build = WindowsBuild(); build && build < 19041) {
-        s_excludeWorks = -1;
-        Log(L"迷你任务栏：系统版本 %lu 不支持截图时排除本窗口，玻璃背景不实时刷新", build);
-        return false;
-    }
-    if (!SetWindowDisplayAffinity(s_hwnd, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */)) {
-        s_excludeWorks = -1;
-        Log(L"迷你任务栏：系统不支持截图时排除本窗口（错误 %lu），玻璃背景不实时刷新", GetLastError());
-        return false;
-    }
+    // 旧系统会把 WDA_EXCLUDEFROMCAPTURE 当成 WDA_MONITOR，留下一块黑色。
+    if (DWORD build = WindowsBuild(); build && build < 19041) return false;
+    if (!SetWindowDisplayAffinity(s_hwnd, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */)) return false;
     s_excluded = true;
     s_excludedAt = NowMs();
     return true;
 }
 
-// 第一次排除后截图时核对一下：面板中间一小块截到的和画上去的一模一样，说明排除不管用
-bool ExcludeWorks() {
-    if (s_excludeWorks) return s_excludeWorks > 0;
-    if (!s_bits || s_lastAlpha != 255) return true;  // 还判断不了，先当管用
-    int size = static_cast<int>(Px(24));
-    int x0 = static_cast<int>(s_L.panelX + s_L.panelW / 2) - size / 2;
-    int y0 = static_cast<int>(s_L.panelY + s_L.panelH / 2) - size / 2;
-    if (x0 < 0 || y0 < 0 || x0 + size > s_width || y0 + size > s_height) return true;
-    RECT r = {s_pos.x + x0, s_pos.y + y0, s_pos.x + x0 + size, s_pos.y + y0 + size};
-    auto seesSelf = [&](bool& failed) {
-        std::vector<DWORD> shot;
-        if (!CaptureScreen(r, shot)) {
-            failed = true;
-            return false;
+struct PanelCaptureSamples {
+    int total = 0, equal = 0, content = 0, equalContent = 0;
+
+    bool ContainsPanelContent() const { return content >= 12 && equalContent * 10 >= content * 9; }
+};
+
+RECT PanelCaptureArea() {
+    const LONG inset = static_cast<LONG>(Px(6));
+    const RECT inner{s_pos.x + static_cast<LONG>(s_L.panelX) + inset, s_pos.y + static_cast<LONG>(s_L.panelY) + inset,
+                     s_pos.x + static_cast<LONG>(s_L.panelX + s_L.panelW) - inset,
+                     s_pos.y + static_cast<LONG>(s_L.panelY + s_L.panelH) - inset};
+    const RECT canvas{s_pos.x, s_pos.y, s_pos.x + s_canvasW, s_pos.y + s_canvasH};
+    RECT screen;
+    IntersectRect(&screen, &inner, &canvas);
+    return screen;
+}
+
+// 优先比对图标和文字，以免把和玻璃同色的背景当成本窗口。
+PanelCaptureSamples SamplePanelCapture(const RECT& area, const std::vector<DWORD>& pixels) {
+    PanelCaptureSamples samples;
+    const LONG width = area.right - area.left, height = area.bottom - area.top;
+    if (!s_bits || s_lastAlpha != 255 || s_canvasW != s_width || s_canvasH != s_height ||
+        width <= 0 || height <= 0 || pixels.size() != static_cast<size_t>(width) * height) return samples;
+    const bool hasContent = s_baseValid && s_base.size() == static_cast<size_t>(s_canvasW) * s_canvasH &&
+                            s_layer.size() == s_base.size();
+    const RECT panel = PanelCaptureArea();
+    RECT overlap;
+    if (!IntersectRect(&overlap, &area, &panel)) return samples;
+    for (LONG y = overlap.top; y < overlap.bottom; y += 2) {
+        const size_t drawnRow = static_cast<size_t>(y - s_pos.y) * s_canvasW;
+        const size_t actualRow = static_cast<size_t>(y - area.top) * width;
+        for (LONG x = overlap.left; x < overlap.right; x += 2) {
+            const size_t index = drawnRow + (x - s_pos.x);
+            const DWORD drawn = s_bits[index];
+            if ((drawn >> 24) != 255) continue;
+            const DWORD actual = pixels[actualRow + (x - area.left)];
+            const bool same = ((drawn ^ actual) & 0x00FFFFFF) == 0;
+            ++samples.total;
+            samples.equal += same;
+            if (hasContent && ((s_base[index] ^ drawn) & 0x00FFFFFF) && (s_layer[index] >> 24) >= 128) {
+                ++samples.content;
+                samples.equalContent += same;
+            }
         }
-        int same = 0;
-        for (int y = 0; y < size; ++y)
-            for (int x = 0; x < size; ++x)
-                if ((shot[static_cast<size_t>(y) * size + x] & 0xFFFFFF) ==
-                    (s_bits[static_cast<size_t>(y0 + y) * s_width + x0 + x] & 0xFFFFFF))
-                    ++same;
-        return same * 10 >= size * size * 9;
-    };
-    bool failed = false;
-    bool self = seesSelf(failed);
-    if (self) {  // 合成器忙的时候可能只是还没生效：等两帧再看一次
-        DwmFlush();
-        DwmFlush();
-        self = seesSelf(failed);
     }
-    if (failed) return true;
-    s_excludeWorks = self ? -1 : 1;
-    if (s_excludeWorks < 0) Log(L"迷你任务栏：截图时排除本窗口不管用，玻璃背景不实时刷新");
-    return s_excludeWorks > 0;
+    return samples;
+}
+
+bool ProbeLiveCapture(bool includeLayered) {
+    if (!s_bits || s_lastAlpha != 255 || s_canvasW != s_width || s_canvasH != s_height) return false;
+    RECT screen = PanelCaptureArea();
+    if (IsRectEmpty(&screen)) return false;
+    MONITORINFO info{sizeof(info)};
+    if (GetMonitorInfoW(MonitorFromRect(&screen, MONITOR_DEFAULTTONEAREST), &info)) {
+        RECT visible;
+        if (!IntersectRect(&visible, &screen, &info.rcMonitor)) return false;
+        screen = visible;
+    }
+    std::vector<DWORD> pixels;
+    if (!CaptureScreen(screen, pixels, includeLayered)) return false;
+    const PanelCaptureSamples samples = SamplePanelCapture(screen, pixels);
+    return samples.content >= 12 ? !samples.ContainsPanelContent() : samples.total >= 12 && samples.equal * 10 < samples.total * 9;
+}
+
+LiveCaptureMode ChooseLiveCaptureMode(bool excluded) {
+    if (excluded && ProbeLiveCapture(true)) return LiveCaptureMode::WithLayered;
+    return ProbeLiveCapture(false) ? LiveCaptureMode::WithoutLayered : LiveCaptureMode::Unchecked;
 }
 
 RECT GrowArea();
@@ -3347,6 +3395,8 @@ bool LivePaused() { return s_anim != Anim::None || s_resize || s_movePanel || s_
 void StopLive() {
     KillTimer(s_hwnd, kTimerLive);
     ++s_shotSeq;
+    s_liveMode = LiveCaptureMode::Unchecked;
+    s_captureRetryLogged = false;
     SetExclude(false);
 }
 
@@ -3355,7 +3405,7 @@ void OnShot();
 // 该截下一张了：先打开排除、等它生效，再交给后台
 void LiveTick() {
     KillTimer(s_hwnd, kTimerLive);
-    if (!s_open || s_preview || s_compact || s_excludeWorks < 0) return;
+    if (!s_open || s_preview || s_compact) return;
     if (s_liveCapture.Pending()) {
         OnShot();
         if (s_liveCapture.Pending()) SetTimer(s_hwnd, kTimerLive, 250, nullptr);
@@ -3365,17 +3415,32 @@ void LiveTick() {
         SetTimer(s_hwnd, kTimerLive, 100, nullptr);
         return;
     }
-    if (!SetExclude(true)) return;
-    double wait = std::max(0.0, kExcludeSettleMs - (NowMs() - s_excludedAt));
+    const bool needsAffinity = s_liveMode != LiveCaptureMode::WithoutLayered || s_liveUsedAffinity;
+    const bool excluded = needsAffinity && SetExclude(true);
+    double wait = excluded ? std::max(0.0, kExcludeSettleMs - (NowMs() - s_excludedAt)) : 0;
     if (wait > 0) {
         SetTimer(s_hwnd, kTimerLive, static_cast<UINT>(std::ceil(wait)), nullptr);
         return;
     }
-    if (!ExcludeWorks()) {
-        SetExclude(false);
-        return;
+    if (s_liveMode != LiveCaptureMode::Unchecked && excluded != s_liveUsedAffinity)
+        s_liveMode = LiveCaptureMode::Unchecked;
+    if (s_liveMode == LiveCaptureMode::Unchecked) {
+        s_liveMode = ChooseLiveCaptureMode(excluded);
+        if (s_liveMode == LiveCaptureMode::Unchecked) {
+            if (!s_captureRetryLogged) Log(L"迷你任务栏：暂时截不到栏后画面，稍后重试（第 %d 条）", s_cur + 1);
+            s_captureRetryLogged = true;
+            SetExclude(false);
+            SetTimer(s_hwnd, kTimerLive, 1000, nullptr);
+            return;
+        }
+        if (s_liveMode == LiveCaptureMode::WithoutLayered)
+            Log(L"迷你任务栏：使用普通桌面截图刷新玻璃（第 %d 条）", s_cur + 1);
+        s_liveUsedAffinity = excluded;
+        if (s_captureRetryLogged) Log(L"迷你任务栏：恢复玻璃实时刷新（第 %d 条）", s_cur + 1);
+        s_captureRetryLogged = false;
     }
-    bool started = s_liveCapture.Start(s_hwnd, WM_APP_SHOT, s_shotSeq, LiveWindow(), s_scale, s_glass);
+    bool started = s_liveCapture.Start(s_hwnd, WM_APP_SHOT, s_shotSeq, LiveWindow(), s_scale, s_glass, true,
+                                       s_liveMode == LiveCaptureMode::WithLayered);
     // 消息队列满时完成通知可能没投递成功，定时器仍能取走结果。
     SetTimer(s_hwnd, kTimerLive, started ? 250 : 500, nullptr);
 }
@@ -3387,11 +3452,17 @@ bool PillMoving();
 // 后台截完了：变了（而且这期间没重新弹出、截的范围没变）就换上重画。背景在变就尽快再截；一直没变就关掉排除，隔一会儿再看
 void OnShot() {
     auto job = s_liveCapture.Take();
-    if (!job || !s_open || s_preview || s_compact || s_excludeWorks < 0) return;
+    if (!job || !s_open || s_preview || s_compact) return;
     RECT now = LiveWindow();
     if (job->generation == s_shotSeq && job->style == s_glass.Style() && job->scale == s_scale && EqualRect(&job->window, &now) &&
         !LivePaused()) {
         if (job->changed) {
+            if (SamplePanelCapture(job->shot.area, job->shot.raw).ContainsPanelContent()) {
+                s_liveMode = LiveCaptureMode::Unchecked;
+                SetExclude(false);
+                SetTimer(s_hwnd, kTimerLive, 100, nullptr);
+                return;
+            }
             s_glass.Adopt(std::move(job->shot), job->scale);
             s_baseValid = false;
             if (PillMoving() || TrayFlipping() || MediaAnimating() || ModulesSliding()) RequestFrame();
@@ -3441,6 +3512,20 @@ void EndHoverOpen() {
     KillTimer(s_hwnd, kTimerHoverLeave);
 }
 
+TrayPress EndTrayPress(bool cancelled) {
+    TrayPress press = std::exchange(s_trayPress, TrayPress{});
+    if (press.index < 0) return press;
+    if (cancelled) {
+        s_ignoreLeftUp = true;
+        if (press.hasDragImage) TrayDrag_End(false);
+    }
+    s_hoverTray = -1;
+    s_overTray = false;
+    if (GetCapture() == s_hwnd) ReleaseCapture();
+    if (press.phase == TrayPressPhase::Dragging) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    return press;
+}
+
 void FinishEditing(bool apply);
 void HideOne();
 void HidePeers();
@@ -3451,6 +3536,7 @@ void HideNow() {
     s_editHover = kPartNone;
     s_hoverModule = -1;
     HideThumb();
+    EndTrayPress(true);
     EndStartMode();
     EndTrayMode();
     EndHoverOpen();
@@ -3502,7 +3588,7 @@ bool s_scaleLayout = false;
     X(s_animStart) X(s_lastSlide) X(s_lastAlpha) X(s_hideFromSlide) X(s_hideFromAlpha) X(s_framePosted)\
     X(s_sliderOn) X(s_sliderPill) X(s_sliders) X(s_monitor) X(s_forceMonitor) X(s_hasVolume)\
     X(s_volume) X(s_muted) X(s_brightness) X(s_brightnessEdited) X(s_hoverControl) X(s_drag)\
-    X(s_wheelRest) X(s_tray) X(s_trayFirst) X(s_trayStyle) X(s_hoverTray) X(s_overTray)\
+    X(s_wheelRest) X(s_tray) X(s_trayFirst) X(s_trayStyle) X(s_hoverTray) X(s_overTray) X(s_trayPress)\
     X(s_trayPage) X(s_flipFrom) X(s_flipDir) X(s_flipStart) X(s_trayMode) X(s_trayModeAt)\
     X(s_trayIdleAt) X(s_trayHot) X(s_trayRefocused) X(s_radioCount) X(s_radioIds) X(s_radioRects)\
     X(s_radio) X(s_hoverRadio) X(s_radioFailed) X(s_radioPolls) X(s_showMedia) X(s_showIme)\
@@ -3513,7 +3599,8 @@ bool s_scaleLayout = false;
     X(s_glass) X(s_base) X(s_baseValid) X(s_canvasDC) X(s_canvas) X(s_canvasOld)\
     X(s_bits) X(s_canvasW) X(s_canvasH) X(s_pillIndex) X(s_pillAt) X(s_pillFrom)\
     X(s_pillTo) X(s_pillStart) X(s_boxFrom) X(s_boxStart) X(s_freePresent) X(s_mediaCutAt) X(s_mediaCut) X(s_layer)\
-    X(s_layerValid) X(s_excluded) X(s_excludedAt) X(s_still) X(s_shotSeq) X(s_liveCapture)\
+    X(s_layerValid) X(s_liveMode) X(s_liveUsedAffinity) X(s_captureRetryLogged) X(s_excluded) X(s_excludedAt) X(s_still)\
+    X(s_shotSeq) X(s_liveCapture)\
     X(s_scaleLayout) X(s_tones) X(s_toneVersion) X(s_toneAt)
 
 struct PanelVars {
@@ -4342,7 +4429,7 @@ void ActivateTray(int i, bool right) {
     TrayMenuAnchor anchor;
     if (right) {
         POINT at = MenuAnchor(ModRect(kModTray, TrayCellRect(i)));
-        if (ClientToScreen(s_hwnd, &at)) anchor = {at, s_edge};
+        if (ClientToScreen(s_hwnd, &at)) anchor = {at, s_edge, s_monitor};
         HideThumb();
         s_trayMode = true;
         s_trayModeAt = GetTickCount();
@@ -4355,6 +4442,98 @@ void ActivateTray(int i, bool right) {
         HideNow();
     }
     Tray_Click(app, right, anchor);
+}
+
+int TrayPressAt(int x, int y) {
+    int index = TrayAt(x, y);
+    if (index < 0 || HitTest(x, y) >= 0 || ControlAt(x, y) != kNone ||
+        RadioAt(x, y) >= 0 || ExtraAt(x, y) != kExtraNone) return -1;
+    return index;
+}
+
+bool OutsidePopupPanels(POINT pt) {
+    RECT bounds = PanelRectAt(s_L, s_pos);
+    if (PtInRect(&bounds, pt)) return false;
+    for (int panel : kPanelSlots) {
+        if (!PeerOpen(panel)) continue;
+        bounds = PeerRect(panel);
+        if (PtInRect(&bounds, pt)) return false;
+    }
+    return true;
+}
+
+bool TrackTrayPress(POINT pt, DWORD now) {
+    auto& press = s_trayPress;
+    if (press.index < 0 || press.index >= TrayCells()) {
+        EndTrayPress(true);
+        return true;
+    }
+    const auto previous = press.phase;
+    const bool wasOutside = press.outside;
+    if (press.phase == TrayPressPhase::Pressed &&
+        (std::abs(pt.x - press.origin.x) >= press.distance || std::abs(pt.y - press.origin.y) >= press.distance)) {
+        press.phase = now - press.time >= kTrayDragHoldMs ? TrayPressPhase::Dragging : TrayPressPhase::Cancelled;
+        if (press.phase == TrayPressPhase::Dragging) {
+            const RectF rect = ModRect(kModTray, TrayGlyphRect(press.index));
+            const int px = std::clamp(static_cast<int>(std::lround(std::min(rect.Width, rect.Height))), 1, 512);
+            press.hasDragImage = TrayDrag_Begin(s_hwnd, pt, px, TrayIconAt(s_tray[press.index], px));
+        }
+    } else if (press.hasDragImage) {
+        TrayDrag_Move(pt);
+    }
+    press.outside = press.phase == TrayPressPhase::Dragging && OutsidePopupPanels(pt);
+    return press.phase != previous || press.outside != wasOutside;
+}
+
+void RefreshTrayPanels(const TrayApp* restored = nullptr) {
+    const auto shown = Tray_Hidden();
+    int reveal = -1;
+    if (restored) {
+        auto item = std::find_if(shown.begin(), shown.end(), [&](const TrayApp& icon) { return Tray_SameIcon(icon, *restored); });
+        if (item != shown.end()) reveal = static_cast<int>(item - shown.begin());
+    }
+    for (int panel : kPanelSlots) {
+        InPanel in(panel);
+        if (!s_open || !Mods().tray) continue;
+        EndTrayPress(true);
+        HideThumb();
+        s_tray = shown;
+        s_trayPage = std::min(s_trayPage, std::max(0, TrayPages() - 1));
+        s_flipFrom = s_hoverTray = s_trayHot = -1;
+        s_overTray = false;
+        FitTiles();
+        FitScreen();
+        s_glass.SetScale(s_scale);
+        if (reveal >= 0 && !TrayOnPage(reveal)) {
+            if (s_trayStyle == kTrayRow)
+                s_trayFirst = std::min(reveal, TrayCells() - TrayRowVisible());
+            else
+                s_trayPage = reveal / 4;
+        }
+        s_first = std::clamp(s_first, 0, std::max(0, ItemCount() - s_visible));
+        UpdatePlacement();
+        s_pillIndex = s_hover = -1;
+        Redraw();
+    }
+}
+
+void ReleaseTrayPress(POINT client, DWORD time) {
+    POINT screen = client;
+    bool mapped = ClientToScreen(s_hwnd, &screen) != FALSE;
+    bool captured = GetCapture() == s_hwnd;
+    if (mapped) TrackTrayPress(screen, time);
+    const TrayPress press = EndTrayPress(false);
+    const bool valid = s_open && press.index >= 0 && press.index < TrayCells();
+    const bool hidden = valid && mapped && captured && press.outside && Tray_HideIcon(s_tray[press.index]);
+    if (press.hasDragImage) TrayDrag_End(hidden);
+    if (!valid) return;
+    if (hidden) {
+        RefreshTrayPanels();
+    } else if (press.phase == TrayPressPhase::Pressed && TrayPressAt(client.x, client.y) == press.index) {
+        ActivateTray(press.index, false);
+    } else {
+        Redraw();
+    }
 }
 
 bool IsShellUi(HWND h) {
@@ -4461,16 +4640,20 @@ void StartClosed(HWND fg) {
     if (fg == s_hwnd && s_prevForeground && IsWindow(s_prevForeground)) ForceForeground(s_prevForeground);
 }
 
+HMONITOR StartCompanionMonitor(HWND start) {
+    HMONITOR mon = MonitorFromWindow(start, MONITOR_DEFAULTTONULL);
+    return mon && Fullscreen_TaskbarHiddenOn(mon) && !Taskbar_IsShownOn(mon) ? mon : nullptr;
+}
+
 // 开始菜单开着时每隔一会儿看一眼前台
 void WatchStart() {
     HWND fg = GetForegroundWindow();
     bool waited = GetTickCount() - s_startAt > kStartWaitMs;
     if (s_followStart) {
         if (IsStartUi(fg) && IsWindowVisible(fg) && !IsCloaked(fg)) {
-            HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
             EndStartMode();
             // 系统可能在另一块屏打开开始菜单。它的任务栏露着或根本没有任务栏，就不用补一条。
-            if (Fullscreen_TaskbarHiddenOn(mon) && !Taskbar_IsShownOn(mon)) {
+            if (HMONITOR mon = StartCompanionMonitor(fg)) {
                 s_keepPrevForeground = s_prevForeground;
                 Open(false, true, false, false, mon);
             }
@@ -4690,8 +4873,9 @@ void StartEditing() {
     for (int panel : kPanelSlots) {
         InPanel in(panel);
         if (!s_open || s_preview || s_compact) continue;
+        EndTrayPress(true);
         if (s_drag != kNone) {  // 拖着音量、亮度时按了 F2
-            s_ignoreEditMouseUp = true;
+            s_ignoreLeftUp = true;
             s_drag = kNone;
             if (GetCapture() == s_hwnd) ReleaseCapture();
         }
@@ -4789,7 +4973,7 @@ void EndEditAction(bool keep) {
 void CancelEditDrag() {
     if (!s_editSession || s_editSession->actionPanel < 0) return;
     InPanel in(s_editSession->actionPanel);
-    s_ignoreEditMouseUp = s_ignoreEditMouseUp || EditDragging();
+    s_ignoreLeftUp = s_ignoreLeftUp || EditDragging();
     s_resize = 0;
     s_resizeFixed = LONG_MIN;
     s_movePanel = s_moveOut = false;
@@ -6525,6 +6709,10 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case WM_SETCURSOR:
+            if (s_trayPress.phase == TrayPressPhase::Dragging) {
+                SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                return TRUE;
+            }
             if (LOWORD(lParam) == HTCLIENT) {
                 POINT pt{};
                 if (!GetCursorPos(&pt) || !ScreenToClient(hwnd, &pt)) break;
@@ -6553,6 +6741,10 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case WM_ACTIVATE:
+            if (LOWORD(wParam) == WA_INACTIVE && s_trayPress.index >= 0) {
+                EndTrayPress(true);
+                Redraw();
+            }
             // 两条一起开着时在两条之间换来换去：都不收起，换过来的这一条接着用键盘
             if (IsOtherPanel(reinterpret_cast<HWND>(lParam))) {
                 if (LOWORD(wParam) == WA_INACTIVE) {
@@ -6736,6 +6928,18 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_MOUSEMOVE: {
             int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+            if (s_trayPress.index >= 0) {
+                POINT pt{x, y};
+                if (!(wParam & MK_LBUTTON)) {
+                    EndTrayPress(true);
+                    Redraw();
+                } else if (ClientToScreen(hwnd, &pt)) {
+                    bool changed = TrackTrayPress(pt, static_cast<DWORD>(GetMessageTime()));
+                    if (s_trayPress.phase == TrayPressPhase::Dragging) SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                    if (changed) Redraw();
+                }
+                return 0;
+            }
             if (EditDragging()) {
                 // 窗口跟着大小、位置挪了，按屏幕坐标算
                 DWORD pos = GetMessagePos();
@@ -6801,6 +7005,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MOUSELEAVE:
+            if (s_trayPress.index >= 0) return 0;
             s_lastMouse = {INT_MIN, INT_MIN};  // 回来时哪怕在同一个位置也要重新算
             s_editHover = kPartNone;
             s_hoverModule = s_wheelScaled = s_hoverGap = -1;
@@ -6818,7 +7023,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_LBUTTONDOWN: {
-            s_ignoreEditMouseUp = false;
+            s_ignoreLeftUp = false;
             int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
             if (s_editing) {  // 编辑模式里只能拖边、拖模块、挪面板
                 if (s_anim == Anim::None && BeginEditAction()) {
@@ -6832,12 +7037,33 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 s_drag = control;
                 SetCapture(hwnd);
                 SetSliderAt(SliderOf(control), x, y);
+            } else if (s_open && !s_preview && !TrayFlipping()) {
+                int index = TrayPressAt(x, y);
+                POINT pt{x, y};
+                if (index >= 0 && ClientToScreen(hwnd, &pt)) {
+                    const int distance = std::max(4, static_cast<int>(std::lround(Px(6))));
+                    s_trayPress = {index, pt, static_cast<DWORD>(GetMessageTime()), distance};
+                    s_hover = -1;
+                    s_hoverControl = kNone;
+                    s_hoverRadio = -1;
+                    s_hoverExtra = kExtraNone;
+                    s_hoverTray = index;
+                    s_overTray = true;
+                    s_keyNav = false;
+                    SetCapture(hwnd);
+                    HideThumb();
+                    Redraw();
+                }
             }
             return 0;
         }
 
         case WM_LBUTTONUP: {
-            if (std::exchange(s_ignoreEditMouseUp, false)) return 0;
+            if (std::exchange(s_ignoreLeftUp, false)) return 0;
+            if (s_trayPress.index >= 0) {
+                ReleaseTrayPress({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}, static_cast<DWORD>(GetMessageTime()));
+                return 0;
+            }
             if (s_editing) {
                 DWORD pos = GetMessagePos();
                 POINT screen = {GET_X_LPARAM(pos), GET_Y_LPARAM(pos)};
@@ -6882,11 +7108,14 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             int hit = HitTest(x, y);
             if (hit >= 0) ActivateIndex(hit, (wParam & MK_SHIFT) != 0, true);
-            else ActivateTray(TrayAt(x, y), false);
             return 0;
         }
 
         case WM_CAPTURECHANGED:
+            if (s_trayPress.index >= 0 && reinterpret_cast<HWND>(lParam) != hwnd) {
+                EndTrayPress(true);
+                Redraw();
+            }
             if (EditDragging() && reinterpret_cast<HWND>(lParam) != hwnd) CancelEditDrag();
             if (s_drag != kNone && reinterpret_cast<HWND>(lParam) != hwnd) {
                 s_drag = kNone;
@@ -6895,15 +7124,20 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_CANCELMODE:
+            if (s_trayPress.index >= 0) {
+                EndTrayPress(true);
+                Redraw();
+            }
             if (EditDragging()) CancelEditDrag();
             break;
 
         case WM_MBUTTONUP:
-            if (s_editing) return 0;
+            if (s_editing || s_trayPress.index >= 0) return 0;
             CloseItem(HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)));
             return 0;
 
         case WM_RBUTTONUP: {
+            if (s_trayPress.index >= 0) return 0;
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (s_editing) {
                 if (!EditDragging()) ShowEditMenu(pt);
@@ -6933,6 +7167,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case WM_MOUSEWHEEL: {
+            if (s_trayPress.index >= 0) return 0;
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};  // 滚轮消息给的是屏幕坐标
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
             if (s_editing) {
@@ -6969,7 +7204,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
-        case WM_KEYDOWN:
+        case WM_KEYDOWN: {
             // 短按 Win 弹出、开始菜单还没出来：回车、空格是要给开始菜单的（在 WM_CHAR 里记下），别打开或最小化选中的窗口
             if (s_compact && !s_startSeen && (s_startPending || s_startMode) && (wParam == VK_RETURN || wParam == VK_SPACE))
                 return 0;
@@ -6987,6 +7222,24 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     else FinishEditing(false);
                 } else if (wParam == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000)) {
                     UndoEdit();
+                }
+                return 0;
+            }
+            const bool undoTray = wParam == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000) &&
+                                  !((GetKeyState(VK_SHIFT) | GetKeyState(VK_MENU)) & 0x8000);
+            if (s_trayPress.index >= 0) {
+                if (wParam == VK_ESCAPE || undoTray) {
+                    EndTrayPress(true);
+                    Redraw();
+                }
+                return 0;
+            }
+            if (undoTray && s_open && !s_preview) {
+                if (!(lParam & (1L << 30))) {
+                    if (auto restored = Tray_UndoHide()) {
+                        TrayDrag_End(false);
+                        RefreshTrayPanels(&*restored);
+                    }
                 }
                 return 0;
             }
@@ -7028,9 +7281,10 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     break;
             }
             return 0;
+        }
 
         case WM_CHAR: {
-            if (s_editing) return 0;
+            if (s_editing || s_trayPress.index >= 0) return 0;
             if (!WindowsShown()) return 0;  // 窗口格子放到了另一条上：这一条不打字筛选
             wchar_t ch = static_cast<wchar_t>(wParam);
             if (s_compact) {  // 开始菜单模式没有显示打的字的地方：开始菜单还没出来就先记下，出来以后补发给它
@@ -7181,9 +7435,11 @@ void Popup_Init() {
 
 void Popup_Destroy() {
     s_editSession.reset();
+    TrayDrag_End(false);
     for (int panel = kPopupPanelCount - 1; panel >= 0; --panel) {
         Use(panel);
         s_editing = false;
+        EndTrayPress(true);
         if (s_hwnd) StopLive();
         s_liveCapture = GlassCapture{};
         s_media = MediaInfo();  // 封面是 GDI+ 位图，要在 GDI+ 关掉之前放掉
@@ -7198,6 +7454,7 @@ void Popup_Destroy() {
         s_panelHwnd[panel] = nullptr;
     }
     Thumb_Destroy();
+    s_scaledIcons.clear();
     Pinned_ClearCache();
     s_fontFamily.reset();
 }
@@ -7229,6 +7486,7 @@ HMONITOR MonitorForPopup(HWND fg, bool preview, bool startMenu = false) {
 void LoadModules(bool preview) {
     // 音量马上就能读到；亮度在后台读，读到之前先显示上次的值
     const ModuleSet& mods = Mods();
+    EndTrayPress(true);
     SyncSliders(false);
     s_brightness = -2;
     for (const auto& known : s_knownBrightness)
@@ -7268,7 +7526,7 @@ void LoadModules(bool preview) {
     s_showBattery = mods.battery && !s_compact && s_battery.present;
     s_hoverExtra = kExtraNone;
 
-    // 托盘图标用后台读好的（面板宽度弹出时就定了，弹出期间读到的新结果留到下次）
+    // 托盘图标用后台读好的，弹出期间读到的新结果留到下次。
     s_tray = mods.tray ? Tray_Hidden() : std::vector<TrayApp>();
     s_trayStyle = s_look.trayStyle;
     s_hoverTray = -1;
@@ -7378,6 +7636,8 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
     s_glass.SetTint(s_look.customTint, s_look.tint);
     s_glass.Capture(window, s_scale);
     ++s_shotSeq;  // 后台截到一半的旧背景不要
+    s_liveMode = LiveCaptureMode::Unchecked;
+    s_captureRetryLogged = false;
     s_still = 0;
     // 弹出动画播完再开始实时刷新背景（预览、开始菜单模式不刷新）
     if (!preview && !startMenu) SetTimer(s_hwnd, kTimerLive, static_cast<UINT>(kShowMs) + 30, nullptr);
@@ -7491,7 +7751,8 @@ void WatchHoverLeave() {
     POINT pt{};
     if (!GetCursorPos(&pt)) return;
     RECT r = {s_pos.x, s_pos.y, s_pos.x + s_width, s_pos.y + s_height};
-    if (PtInRect(&r, pt) || Thumb_ContainsPoint(s_hwnd, pt) || s_menuOpen || s_drag != kNone || s_trayMode) {
+    if (PtInRect(&r, pt) || Thumb_ContainsPoint(s_hwnd, pt) || s_menuOpen || s_drag != kNone ||
+        s_trayMode || s_trayPress.index >= 0) {
         s_hoverAwayAt = 0;
         return;
     }
@@ -7787,6 +8048,7 @@ void HideOne() {
     if (s_editing) FinishEditing(false);
     s_editHover = kPartNone;
     s_drag = kNone;
+    EndTrayPress(true);
     if (GetCapture() == s_hwnd) ReleaseCapture();
     EndStartMode();
     EndTrayMode();
@@ -7940,16 +8202,23 @@ void Popup_StartMenu(DWORD vk) {
             return;
         }
     }
-    if (s_open && !s_preview) {
-        ActivateIndex(0);  // 迷你任务栏已经开着：和点它上面的开始按钮一样
-        return;
-    }
     if (multiScreen) {
+        // 单独弹出的侧栏也要和其余栏一起收起，短按只交给系统开一次开始菜单。
+        if (Popup_Monitor()) {
+            Popup_Hide();
+            Fullscreen_QuietStartMenu();
+            SendWinTap(vk);
+            return;
+        }
         s_prevForeground = fg;
         s_startAt = GetTickCount();
         s_followStart = SetTimer(s_hwnd, kTimerStart, kStartWatchMs, nullptr) != 0;
         if (s_followStart) Fullscreen_QuietStartMenu();
         SendWinTap(vk);
+        return;
+    }
+    if (s_open && !s_preview) {
+        ActivateIndex(0);  // 迷你任务栏已经开着：和点它上面的开始按钮一样
         return;
     }
     Log(L"任务栏藏着时短按 Win：先弹出迷你任务栏，再打开开始菜单");

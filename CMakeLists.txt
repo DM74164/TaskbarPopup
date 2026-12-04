@@ -4,7 +4,7 @@ project(TaskbarPopup LANGUAGES CXX RC)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-add_executable(TaskbarPopup WIN32
+set(TP_SOURCES
     src/main.cpp
     src/hook.cpp
     src/fullscreen.cpp
@@ -25,16 +25,17 @@ add_executable(TaskbarPopup WIN32
     src/float_windows.cpp
     src/hotkeys.cpp
     src/tray.cpp
+    src/tray_drag.cpp
     src/lang.cpp
     src/radios.cpp
     src/attention.cpp
     src/indicators.cpp
     src/media.cpp
-    src/app.rc
 )
+add_executable(TaskbarPopup WIN32 ${TP_SOURCES} src/app.rc)
 
-target_compile_definitions(TaskbarPopup PRIVATE
-    UNICODE _UNICODE NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+set(TP_WIN_DEFINITIONS UNICODE _UNICODE NOMINMAX _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+target_compile_definitions(TaskbarPopup PRIVATE ${TP_WIN_DEFINITIONS})
 
 if(NOT DEFINED TP_VERSION AND DEFINED ENV{TP_VERSION})
     set(TP_VERSION "$ENV{TP_VERSION}")
@@ -58,9 +59,10 @@ if(DEFINED TP_VERSION)
     endif()
 endif()
 
-target_link_libraries(TaskbarPopup PRIVATE
+set(TP_WIN_LIBRARIES
     user32 gdi32 gdiplus shell32 comctl32 dwmapi shcore advapi32 ole32 uuid
     oleaut32 dxva2 winhttp iphlpapi imm32 comdlg32)
+target_link_libraries(TaskbarPopup PRIVATE ${TP_WIN_LIBRARIES})
 
 if(MSVC)
     # 源文件和路径可能含中文，资源编译器也要按 UTF-8 读取。
@@ -72,4 +74,27 @@ if(MSVC)
 else()
     target_compile_options(TaskbarPopup PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
     target_link_options(TaskbarPopup PRIVATE -municode -static -static-libgcc -static-libstdc++)
+endif()
+
+option(BUILD_TESTING "Build Windows regression checks" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+    set(TP_CHECK_SOURCES ${TP_SOURCES})
+    # 这些模块在测试的翻译单元里编译，该处替换涉及桌面或 Explorer 的 Win32 调用。
+    list(REMOVE_ITEM TP_CHECK_SOURCES src/fullscreen.cpp src/hook.cpp src/popup.cpp
+        src/settings_dialog.cpp src/thumbnail.cpp src/tray.cpp src/tray_drag.cpp)
+    add_executable(TaskbarPopupChecks ${TP_CHECK_SOURCES}
+        tests/checks.cpp tests/fullscreen_check.cpp tests/hook_check.cpp tests/popup_check.cpp
+        tests/settings_check.cpp tests/thumbnail_check.cpp tests/tray_check.cpp tests/tray_visual_check.cpp)
+    target_compile_definitions(TaskbarPopupChecks PRIVATE ${TP_WIN_DEFINITIONS})
+    target_link_libraries(TaskbarPopupChecks PRIVATE ${TP_WIN_LIBRARIES})
+    if(MSVC)
+        target_compile_options(TaskbarPopupChecks PRIVATE /utf-8)
+        set_property(TARGET TaskbarPopupChecks PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    endif()
+    foreach(check IN ITEMS tray-icons tray-legacy-settings tray-drag tray-animation tray-cursor glass-live settings-pages settings-transfer
+                           fullscreen win-key mixed-dpi)
+        add_test(NAME ${check} COMMAND TaskbarPopupChecks ${check})
+        set_tests_properties(${check} PROPERTIES TIMEOUT 30)
+    endforeach()
 endif()

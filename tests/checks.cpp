@@ -1,0 +1,37 @@
+#include "checks.h"
+
+#include <string_view>
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    const std::string_view name = argv[1];
+    Checks checks;
+    if (name == "tray-icons") {
+        CheckTrayIcons(checks);
+    } else if (name == "glass-live") {
+        CheckGlassLive(checks);
+    } else if (name == "tray-cursor") {
+        CheckTrayCursor(checks);
+    } else if (name == "tray-legacy-settings") {
+        CheckTrayLegacySettings(checks);
+    } else if (name == "tray-drag") {
+        CheckTrayHide(checks);
+    } else if (name == "tray-animation") {
+        CheckTrayAnimation(checks);
+    } else if (name == "settings-pages") {
+        CheckSettingsPages(checks);
+    } else if (name == "settings-transfer") {
+        CheckSettingsTransfer(checks);
+    } else if (name == "fullscreen") {
+        CheckFullscreen(checks);
+    } else if (name == "win-key") {
+        CheckWinKey(checks);
+        CheckStartMonitor(checks);
+    } else if (name == "mixed-dpi") {
+        CheckTrayMenuDpi(checks);
+        CheckThumbnailDpi(checks);
+    } else {
+        return 2;
+    }
+    return checks.failures ? 1 : 0;
+}

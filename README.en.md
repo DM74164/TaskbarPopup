@@ -42,7 +42,11 @@ When the taskbar is hidden, a short press of Win can open the system Start menu 
 
 ### Tray icons
 
-Hidden tray icons are stacked four at a time by default. Scroll or press ← → to turn pages. Choose "In a row" in Status & controls, or stretch or shrink the tray in edit mode to switch between styles.
+Hidden tray icons are stacked four at a time by default. Scroll or press ← → to turn pages. Choose "In a row" under Status & controls → Tray icons, or resize the tray in a free layout to switch styles.
+
+On Windows 11, the mini taskbar uses the latest system icon snapshots read in the background.
+
+Hold the left mouse button on a tray icon for **0.2 seconds**, then drag. The icon rocks as it follows the pointer. Release outside all mini bars to see the icon dissolve and hide, or release over a bar or press Esc to cancel. TaskbarPopup saves hidden icons across restarts. Press **Ctrl+Z** in the mini taskbar to restore them, most recent first. Icons that share a Windows tray identifier are distinguished by their running instances. The motion follows the Windows Animation effects setting.
 
 Left-click works like the system tray. Right-click opens the app's tray menu directly. Menus that support positioning open next to the icon on the mini taskbar. When the taskbar is hidden, the app masks the system tray while opening it to deliver the click.
 
@@ -50,13 +54,13 @@ Left-click works like the system tray. Right-click opens the app's tray menu dir
 
 ### Volume, brightness, Wi-Fi and Bluetooth
 
-Drag or scroll to set volume and brightness. Right-click the volume control to pick a playback device, for example to switch between speakers and headphones. Click the Wi-Fi or Bluetooth button to turn it on or off; right-click it for the system's network list or Bluetooth device list. Volume and brightness can be turned off separately on the Status & controls page of Settings, and the "Capsule" button next to each switches it to a thick capsule instead of a thin track with a round thumb. At the bottom, a capsule is as tall as the icons and sits in the icon row. Whether a control lies across or stands up follows the shape of its box in edit mode, in either style.
+Drag or scroll to set volume and brightness. Right-click the volume control to pick a playback device, for example to switch between speakers and headphones. Click the Wi-Fi or Bluetooth button to turn it on or off. Right-click it for the system's network list or Bluetooth device list. To show or hide these modules, press F2 and right-click the bar. Use Status & controls in Settings to choose the capsule style for volume or brightness on each bar. At the bottom, a capsule is as tall as the icons and sits in the icon row. To change the orientation, reshape its box in edit mode.
 
 ![Drag to set the volume, click to turn Wi-Fi off and on, right-click for the network list](docs/demo/en/quick.webp)
 
 ### Media, input mode and battery
 
-Next to the clock you'll find the cover art of what's playing; point at it to see the title. Click the cover and previous, pause / play and next pop out over it; they tuck away when the mouse leaves. When something starts playing, it is added onto the panel, which gets a little longer while the icons keep their size (also when you have arranged items yourself: it takes no room while nothing plays and slots back into its place when something does). There's also the input mode (中 / 英 for Chinese), which you can click to switch, and on laptops, the battery level and charging state. Turn off what you don't need on the Status & controls page in Settings; pick Bottom, Left, or Right under "Settings for" first. A bar you've arranged in edit mode can also turn off its Start button and window icons there. The mini taskbar pops up to show each change. If turning things off leaves empty space on the panel, the remaining icons grow to fill it (up to 150%). The clock settings are there too, where you can add the weekday or seconds, or drop the date.
+Next to the clock you'll find the cover art of what's playing. Point at it to see the title. Click the cover for previous, pause / play and next. The controls tuck away when the mouse leaves. When playback starts, the panel gets a little longer while the icons keep their size. In a free layout, the cover slots back into the same place and takes no room while nothing plays. Click the input mode (中 / 英 for Chinese) to switch it. Laptops can also show the battery level and charging state. Press F2 and right-click the bar to show or hide modules. If turning things off leaves empty space on the panel, the remaining icons grow to fill it (up to 150%). Use Status & controls → Clock contents to select the date, weekday and seconds.
 
 ### New message alerts
 
@@ -113,7 +117,7 @@ On the Presets & backup page in Settings, save the current look as a preset (up 
 
 ### Position and alignment
 
-Place the mini taskbar at the bottom, on either side, or on two edges. Choose **All three** under **Size & position** to open the bottom, left, and right bars together from the tray, by holding Win, or with the mini taskbar hotkey. Use **Status & controls → Settings for** to choose modules for the bottom, left, or right bar. Each bar saves its own layout, placement, and corner radius. The bottom can follow the system, be centered, or align left or right, and edit mode lets you drag it into position. Set individual hotkeys to open or close each edge separately.
+Place the mini taskbar at the bottom, on either side, or on two edges. Choose **All three** under **Size & position** to open the bottom, left, and right bars together from the tray, by holding Win, or with the mini taskbar hotkey. Press **F2**, right-click a bar to choose its modules, and press **Enter** to save. Each bar saves its own layout, placement, and corner radius. The bottom can follow the system, be centered, or align left or right, and edit mode lets you drag it into position. Set individual hotkeys to open or close each edge separately.
 
 When you switch to **All three** from the original layout, the bottom bar holds Start and app windows, the left bar holds hidden tray icons, and the right bar holds media, input, the clock, volume, brightness, Wi-Fi, and Bluetooth. Saved custom layouts take precedence.
 
@@ -152,7 +156,7 @@ Download the ZIP for your architecture from Assets on the [Releases](../../relea
 
 ## Settings
 
-Right-click the tray icon → Settings. Options are grouped into Taskbar, Mini taskbar, Status & controls, Size & position, Displays, Appearance, Presets & backup, Hotkeys, and Startup & updates; switch with the navigation on the left (or Ctrl+Tab). Tab, arrow keys and Space work too. Changes take effect right away; there is no OK button. Settings are stored in `%APPDATA%\TaskbarPopup\settings.ini`.
+Right-click the tray icon to open Settings. Use the sidebar or **Ctrl+Tab** to change categories. Taskbar, Size & position, Appearance, and Hotkeys have tabs above the controls. Click a tab or press **PgUp / PgDn** to switch. Returning to a category reopens its last tab. Use Tab, the arrow keys, and Space to operate the controls. Changes are saved automatically in `%APPDATA%\TaskbarPopup\settings.ini`.
 
 ![Settings grouped by page, with the language switching instantly](docs/demo/en/settings.webp)
 

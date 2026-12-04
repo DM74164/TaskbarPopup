@@ -3,11 +3,13 @@
 // 托盘区是资源管理器自己的，没有公开接口能拿到别的程序的托盘图标。这里：
 //   - 图标和名字（在后台线程上读，迷你任务栏弹出时直接用读好的，每 15 秒、每次收起后重新读一遍）：
 //     Win11：系统给每个托盘图标记在 HKCU\Control Panel\NotifyIconSettings 里（程序路径、最初的提示文字、
-//     是否在任务栏上一直显示、图标 GUID、图标快照 PNG），只列出程序正在运行、没设成一直显示的。
+//     是否在任务栏上一直显示、图标 GUID 或 UID、图标快照 PNG）。实际登记的图标按 GUID 或窗口与 UID 分开，
+//     同一个 UID 可以属于同一程序的多个窗口。只列出程序正在运行、没设成一直显示的。
+//     Windows 11 的图案取自系统保存的 PNG 快照。
 //     Win10 没有这些记录：“隐藏的图标”是资源管理器里的一个工具栏，直接读它的按钮（图标、提示文字、属于哪个窗口）
 //   - 点击：在后台线程上用 UI 自动化在系统托盘里找到对应的按钮。左键先直接“调用”它（和在托盘里按回车一样，
-//     不用把系统任务栏、隐藏的图标弹出来，Win10 不试这一步）；不行或者是右键，就展开“隐藏的图标”，在它上面模拟一次真的鼠标单击，
-//     右键仍由程序自己弹菜单，再把新弹出的菜单移到迷你任务栏的图标旁。
+//     不用把系统任务栏、隐藏的图标弹出来，Win10 不试这一步）。右键优先调用控件的上下文菜单，必要时模拟点击并收回光标。
+//     再把所属应用的菜单移到迷你任务栏的图标旁。
 //     任务栏被本程序藏着时 UI 自动化看不到里面的按钮：先从它的子窗口找，
 //     还找不到就临时把它显示出来（自动隐藏开着，只在屏幕底边露一条线），点完、菜单关了再藏回去。
 //     找不到时只在左键操作中尝试启动程序（多数托盘程序会把开着的窗口调出来）。
@@ -22,8 +24,10 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <string_view>
 
 namespace app {
+
 namespace {
 
 // 自己定义一份，免得依赖头文件里 GUID 的链接方式
@@ -32,6 +36,9 @@ const IID kIidUIAutomation = {0x30cbe57d, 0xd9d0, 0x452a, {0xab, 0x13, 0x7a, 0xc
 const IID kIidInvokePattern = {0xfb377fbe, 0x8ea6, 0x46d5, {0x9c, 0x73, 0x64, 0x99, 0x64, 0x2d, 0x30, 0x59}};
 const IID kIidTogglePattern = {0x94cf8058, 0x9b8d, 0x4ab9, {0x8b, 0xfd, 0x4c, 0xd0, 0xa3, 0x3c, 0x8c, 0x70}};
 const IID kIidExpandCollapsePattern = {0x619be086, 0x1f4e, 0x4ee4, {0xba, 0xfa, 0x21, 0x01, 0x28, 0x73, 0x87, 0x30}};
+#ifdef __IUIAutomationElement3_INTERFACE_DEFINED__
+const IID kIidUIAutomationElement3 = {0x8471df34, 0xaee0, 0x4a01, {0xa7, 0xde, 0x7d, 0xb9, 0xaf, 0x12, 0xc2, 0x96}};
+#endif
 
 template <class T>
 struct Ref {
@@ -87,8 +94,25 @@ std::wstring ResolvePath(const std::wstring& path) {
     return full;
 }
 
-std::set<std::wstring> RunningExes() {
-    std::set<std::wstring> exes;
+struct TrayOwner {
+    HWND window;
+    DWORD pid;
+};
+
+std::map<std::wstring, std::vector<TrayOwner>> RunningTrayWindows() {
+    std::map<DWORD, std::vector<HWND>> windows;
+    auto collect = [](HWND hwnd, LPARAM param) -> BOOL {
+        DWORD pid = 0;
+        if (GetWindowThreadProcessId(hwnd, &pid))
+            (*reinterpret_cast<decltype(windows)*>(param))[pid].push_back(hwnd);
+        return TRUE;
+    };
+    LPARAM param = reinterpret_cast<LPARAM>(&windows);
+    EnumWindows(collect, param);
+    for (HWND h = nullptr; (h = FindWindowExW(HWND_MESSAGE, h, nullptr, nullptr)) != nullptr;)
+        collect(h, param);
+
+    std::map<std::wstring, std::vector<TrayOwner>> exes;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return exes;
     PROCESSENTRY32W pe = {sizeof(pe)};
@@ -97,7 +121,14 @@ std::set<std::wstring> RunningExes() {
         if (!h) continue;
         wchar_t path[MAX_PATH];
         DWORD size = MAX_PATH;
-        if (QueryFullProcessImageNameW(h, 0, path, &size)) exes.insert(Lower(path));
+        if (QueryFullProcessImageNameW(h, 0, path, &size)) {
+            auto& owners = exes[Lower(path)];
+            auto found = windows.find(pe.th32ProcessID);
+            if (found != windows.end()) {
+                std::sort(found->second.begin(), found->second.end(), std::less<HWND>{});
+                for (HWND window : found->second) owners.push_back({window, pe.th32ProcessID});
+            }
+        }
         CloseHandle(h);
     }
     CloseHandle(snap);
@@ -243,14 +274,73 @@ std::wstring FileName(const std::wstring& path) {
     return slash == std::wstring::npos ? path : path.substr(slash + 1);
 }
 
+bool GetTrayIconRect(const TrayApp& app, RECT& rect) {
+    if (!app.iconId.cbSize) return false;
+    if (app.iconId.hWnd) {
+        DWORD pid = 0;
+        if (!GetWindowThreadProcessId(app.iconId.hWnd, &pid) || pid != app.ownerPid) return false;
+    }
+    rect = {};
+    return SUCCEEDED(Shell_NotifyIconGetRect(&app.iconId, &rect)) && !IsRectEmpty(&rect);
+}
+
+// 溢出面板收着时多个图标可能都返回展开按钮的位置，仍能用来确认哪些标识已登记。
+std::vector<TrayApp> RegisteredIcons(const TrayApp& record, const std::vector<TrayOwner>& owners,
+                                     std::optional<UINT> uid) {
+    std::vector<TrayApp> found;
+    RECT rect{};
+    if (record.iconId.cbSize) {
+        if (GetTrayIconRect(record, rect)) found.push_back(record);
+    } else if (uid) {
+        for (const TrayOwner& owner : owners) {
+            TrayApp candidate = record;
+            candidate.iconId = {sizeof(NOTIFYICONIDENTIFIER), owner.window, *uid, {}};
+            candidate.ownerPid = owner.pid;
+            if (GetTrayIconRect(candidate, rect)) found.push_back(std::move(candidate));
+        }
+    }
+    for (auto& app : found) app.exact = true;
+    return found;
+}
+
+bool SameIconId(const TrayApp& a, const TrayApp& b) {
+    return a.iconId.hWnd == b.iconId.hWnd && a.iconId.uID == b.iconId.uID &&
+           IsEqualGUID(a.iconId.guidItem, b.iconId.guidItem);
+}
+
+void LoadIconSnapshot(HKEY key, const std::wstring& subkey, TrayApp& app) {
+    std::vector<BYTE> png;
+    DWORD bytes = 0;
+    if (RegQueryValueExW(key, L"IconSnapshot", nullptr, nullptr, nullptr, &bytes) == ERROR_SUCCESS && bytes > 0) {
+        png.resize(bytes);
+        if (RegQueryValueExW(key, L"IconSnapshot", nullptr, nullptr, png.data(), &bytes) == ERROR_SUCCESS) png.resize(bytes);
+        else png.clear();
+    }
+    auto& cached = s_iconCache[subkey];
+    if (!cached.icon || cached.png != png) {
+        auto icon = BitmapFromPng(png);
+        if (!icon) icon = ExeIcon(app.exe);
+        cached = {std::move(png), icon, icon ? LargeFor(app.exe, icon.get()) : nullptr};
+        app.icon = cached.icon;
+        app.iconLarge = cached.large;
+        LogIcon(app);
+    }
+    app.icon = cached.icon;
+    app.iconLarge = cached.large;
+}
+
 // Win11：系统给每个托盘图标记下的设置
 std::vector<TrayApp> LoadFromSettings() {
     std::vector<TrayApp> apps;
     HKEY root;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &root) != ERROR_SUCCESS)
         return apps;
-    std::set<std::wstring> running = RunningExes();
-    std::map<std::pair<std::wstring, bool>, size_t> entries;
+    auto running = RunningTrayWindows();
+    using AppKey = std::pair<std::wstring, bool>;
+    std::map<AppKey, TrayApp> fallback;
+    std::set<AppKey> registered;
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    bool canQuery = taskbar && !IsHungAppWindow(taskbar);
     wchar_t sub[256];
     for (DWORD i = 0;; ++i) {
         DWORD len = 256;
@@ -258,49 +348,50 @@ std::vector<TrayApp> LoadFromSettings() {
         HKEY key;
         if (RegOpenKeyExW(root, sub, 0, KEY_READ, &key) != ERROR_SUCCESS) continue;
         TrayApp app;
+        app.trayRecord = sub;
         app.exe = ResolvePath(RegString(key, L"ExecutablePath"));
-        std::wstring lower = Lower(app.exe);
-        DWORD promoted = 0, size = sizeof(promoted);
-        RegGetValueW(key, nullptr, L"IsPromoted", RRF_RT_REG_DWORD, nullptr, &promoted, &size);
-        if (app.exe.empty() || !running.count(lower)) {
+        auto process = running.find(Lower(app.exe));
+        if (process == running.end()) {
             RegCloseKey(key);
             continue;
         }
-        // 一直显示的和收起来的各显示一份，但保留两组里每个图标的 GUID。
+        DWORD promoted = 0, size = sizeof(promoted);
+        RegGetValueW(key, nullptr, L"IsPromoted", RRF_RT_REG_DWORD, nullptr, &promoted, &size);
         app.promoted = promoted != 0;
-        auto [entry, added] = entries.try_emplace(std::make_pair(lower, app.promoted), apps.size());
-        if (added) {
-            app.name = FirstLine(RegString(key, L"InitialTooltip"));
-            std::vector<BYTE> png;
-            DWORD bytes = 0;
-            if (RegQueryValueExW(key, L"IconSnapshot", nullptr, nullptr, nullptr, &bytes) == ERROR_SUCCESS && bytes > 0) {
-                png.resize(bytes);
-                if (RegQueryValueExW(key, L"IconSnapshot", nullptr, nullptr, png.data(), &bytes) == ERROR_SUCCESS) png.resize(bytes);
-                else png.clear();
-            }
-            if (app.name.empty()) app.name = FileName(app.exe);
-            auto& cached = s_iconCache[lower];
-            if (!cached.icon || cached.png != png) {
-                std::shared_ptr<Gdiplus::Bitmap> icon = png.empty() ? nullptr : BitmapFromPng(png);
-                if (!icon) icon = ExeIcon(app.exe);
-                cached = {std::move(png), icon, icon ? LargeFor(app.exe, icon.get()) : nullptr};
-                app.icon = cached.icon;
-                app.iconLarge = cached.large;
-                LogIcon(app);
-            }
-            app.icon = cached.icon;
-            app.iconLarge = cached.large;
-            apps.push_back(std::move(app));
-        }
+        app.name = FirstLine(RegString(key, L"InitialTooltip"));
+        if (app.name.empty()) app.name = FileName(app.exe);
         std::wstring iconGuid = RegString(key, L"IconGuid");
         GUID guid{};
-        if (!iconGuid.empty() && SUCCEEDED(CLSIDFromString(iconGuid.c_str(), &guid)) && !IsEqualGUID(guid, GUID{})) {
-            auto& guids = apps[entry->second].iconGuids;
-            if (std::find(guids.begin(), guids.end(), guid) == guids.end()) guids.push_back(guid);
+        if (!iconGuid.empty() && SUCCEEDED(CLSIDFromString(iconGuid.c_str(), &guid)) && !IsEqualGUID(guid, GUID{}))
+            app.iconId = {sizeof(NOTIFYICONIDENTIFIER), nullptr, 0, guid};
+        DWORD uid = 0;
+        size = sizeof(uid);
+        std::optional<UINT> iconUid;
+        if (!app.iconId.cbSize && RegGetValueW(key, nullptr, L"UID", RRF_RT_REG_DWORD, nullptr, &uid, &size) == ERROR_SUCCESS)
+            iconUid = uid;
+
+        AppKey appKey{process->first, app.promoted};
+        auto live = canQuery ? RegisteredIcons(app, process->second, iconUid) : std::vector<TrayApp>{};
+        if (!live.empty()) {
+            registered.insert(appKey);
+            LoadIconSnapshot(key, sub, app);
+            for (TrayApp& icon : live) {
+                if (std::any_of(apps.begin(), apps.end(), [&](const TrayApp& other) { return SameIconId(icon, other); }))
+                    continue;
+                icon.icon = app.icon;
+                icon.iconLarge = app.iconLarge;
+                apps.push_back(std::move(icon));
+            }
+        } else if (!registered.count(appKey) && !fallback.count(appKey)) {
+            // 系统暂时不返回位置时，保留应用级的旧式查找，已有实际图标时不加历史项。
+            LoadIconSnapshot(key, sub, app);
+            fallback.emplace(std::move(appKey), std::move(app));
         }
         RegCloseKey(key);
     }
     RegCloseKey(root);
+    for (auto& [key, app] : fallback)
+        if (!registered.count(key)) apps.push_back(std::move(app));
     return apps;
 }
 
@@ -341,7 +432,7 @@ bool LoadFromToolbar(std::vector<TrayApp>& apps) {
                                                      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     DWORD_PTR count = 0;
     bool ok = remote && ask(TB_BUTTONCOUNT, 0, 0, count);
-    std::set<std::wstring> seen;  // 同一个图标只列一次
+    std::set<std::pair<UINT_PTR, UINT>> seen;
     for (DWORD_PTR i = 0; ok && i < count; ++i) {
         TBBUTTON button = {};
         TrayButtonData data = {};
@@ -369,7 +460,10 @@ bool LoadFromToolbar(std::vector<TrayApp>& apps) {
         }
         app.name = FirstLine(tip);
         if (app.name.empty()) app.name = FileName(app.exe);
-        if (!seen.insert(Lower(app.exe) + L"|" + app.name).second) continue;
+        if (!seen.emplace(reinterpret_cast<UINT_PTR>(data.hwnd), data.id).second) continue;
+        app.iconId = {sizeof(NOTIFYICONIDENTIFIER), data.hwnd, data.id, {}};
+        GetWindowThreadProcessId(data.hwnd, &app.ownerPid);
+        app.exact = true;
         if (data.icon) app.icon = BitmapFromIcon(data.icon);  // 句柄归资源管理器，不能 DestroyIcon
         if (!app.icon) app.icon = ExeIcon(app.exe);
         if (app.icon) app.iconLarge = LargeFor(app.exe, app.icon.get());
@@ -383,8 +477,28 @@ bool LoadFromToolbar(std::vector<TrayApp>& apps) {
 
 std::vector<TrayApp> Load() {
     std::vector<TrayApp> apps;
-    if (LegacyTray() && LoadFromToolbar(apps)) return apps;
-    return LoadFromSettings();
+    if (!LegacyTray() || !LoadFromToolbar(apps)) apps = LoadFromSettings();
+    std::map<std::pair<std::wstring, std::wstring>, std::vector<TrayApp*>> sameName;
+    std::map<DWORD, ULONGLONG> startTimes;
+    for (auto& app : apps) {
+        if (app.ownerPid) {
+            auto [time, inserted] = startTimes.try_emplace(app.ownerPid, 0);
+            if (inserted) {
+                if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, app.ownerPid)) {
+                    FILETIME start{}, exit{}, kernel{}, user{};
+                    if (GetProcessTimes(process, &start, &exit, &kernel, &user))
+                        time->second = (static_cast<ULONGLONG>(start.dwHighDateTime) << 32) | start.dwLowDateTime;
+                    CloseHandle(process);
+                }
+            }
+            app.ownerStart = time->second;
+        }
+        if (!app.promoted) sameName[{Lower(app.exe), app.name}].push_back(&app);
+    }
+    for (const auto& [key, icons] : sameName)
+        if (icons.size() > 1)
+            for (size_t i = 0; i < icons.size(); ++i) icons[i]->ordinal = static_cast<int>(i + 1);
+    return apps;
 }
 
 DWORD WINAPI LoadThread(LPVOID) {
@@ -546,32 +660,35 @@ const Button* ButtonAtIcon(const std::vector<Button>& buttons, const RECT& icon)
     return match;
 }
 
-const Button* BestMatch(const std::vector<Button>& buttons, const TrayApp& app, bool needOnScreen) {
+const Button* BestMatch(const std::vector<Button>& buttons, const TrayApp& app, bool needOnScreen,
+                        bool allowName = true, bool* ambiguous = nullptr) {
     if (buttons.empty()) return nullptr;
     // 提示文字可能只有实时状态。用登记的图标标识找屏幕上的按钮。
-    for (const GUID& guid : app.iconGuids) {
-        NOTIFYICONIDENTIFIER id{};
-        id.cbSize = sizeof(id);
-        id.guidItem = guid;
-        RECT icon{};
-        if (FAILED(Shell_NotifyIconGetRect(&id, &icon))) continue;
+    RECT icon{};
+    if (GetTrayIconRect(app, icon)) {
         if (const Button* b = ButtonAtIcon(buttons, icon)) {
-            Log(L"托盘：按图标 GUID 找到 %ls", app.name.c_str());
+            Log(L"托盘：按图标标识找到 %ls", app.name.c_str());
             return b;
         }
     }
+    if (app.exact || !allowName) return nullptr;
 
     const Button* best = nullptr;
     int bestScore = 0;
+    bool tied = false;
     for (const Button& b : buttons) {
         if (IsChevron(b) || IsTaskButton(b) || (needOnScreen && !OnScreen(b.rect))) continue;
         int score = MatchScore(b.name, app);
         if (score > bestScore) {
             best = &b;
             bestScore = score;
+            tied = false;
+        } else if (score > 0 && score == bestScore) {
+            tied = true;
         }
     }
-    return best;
+    if (ambiguous) *ambiguous = tied;
+    return tied ? nullptr : best;
 }
 
 // 先试“调用”，再试“切换”“展开”（“显示隐藏的图标”在不同版本里可能是这几种按钮之一）
@@ -603,32 +720,60 @@ bool Press(const Button& b) {
     return false;
 }
 
+bool ShowContextMenu(const Button& button) {
+#ifdef __IUIAutomationElement3_INTERFACE_DEFINED__
+    Ref<IUIAutomationElement3> element;
+    return button.element &&
+           SUCCEEDED(button.element->QueryInterface(kIidUIAutomationElement3, reinterpret_cast<void**>(&element.p))) &&
+           element.p && element->ShowContextMenu() == S_OK;
+#else
+    (void)button;
+    return false;
+#endif
+}
+
+bool NearCursorPoint(POINT a, POINT b) { return std::abs(a.x - b.x) <= 2 && std::abs(a.y - b.y) <= 2; }
+
+struct TrayCursorReturn {
+    POINT original, target;
+    ULONGLONG until;
+    bool watching = true;
+
+    void Check() {
+        if (!watching || GetTickCount64() > until) return;
+        POINT now{};
+        if (!GetCursorPos(&now) || NearCursorPoint(now, original)) return;
+        if (NearCursorPoint(now, target)) SetCursorPos(original.x, original.y);
+        else watching = false;  // 用户已经移到别处
+    }
+};
+
 bool SendClick(POINT at, bool right, const POINT* returnTo) {
     int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1), vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1);
+    int vw = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN)), vh = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
     if (GetSystemMetrics(SM_SWAPBUTTON)) right = !right;  // 左右键对调了：发的是物理按键
     auto move = [&](POINT p) {
         INPUT input{};
         input.type = INPUT_MOUSE;
-        input.mi.dx = static_cast<LONG>((p.x - vx) * 65535LL / vw);
-        input.mi.dy = static_cast<LONG>((p.y - vy) * 65535LL / vh);
-        input.mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
+        input.mi.dx = static_cast<LONG>((2LL * std::clamp(p.x - vx, 0L, static_cast<LONG>(vw - 1)) + 1) * 32768 / vw);
+        input.mi.dy = static_cast<LONG>((2LL * std::clamp(p.y - vy, 0L, static_cast<LONG>(vh - 1)) + 1) * 32768 / vh);
+        input.mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE;
+        input.mi.dwExtraInfo = kHookInputMarker;
         return input;
     };
-    const INPUT atIcon = move(at);
-    INPUT in[4] = {atIcon, atIcon, atIcon};
-    in[1].mi.dwFlags |= right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
-    in[2].mi.dwFlags |= right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+    INPUT in[4] = {move(at)};
+    for (int i : {1, 2}) {
+        in[i].type = INPUT_MOUSE;
+        in[i].mi.dwExtraInfo = kHookInputMarker;
+    }
+    in[1].mi.dwFlags = right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+    in[2].mi.dwFlags = right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
     // 同一批输入里右键并回到原位，不在系统托盘停留等待菜单。
     UINT count = 3;
     if (returnTo) in[count++] = move(*returnTo);
     UINT sent = SendInput(count, in, sizeof(INPUT));
-    if (sent >= 2 && sent < count) sent += SendInput(count - sent, in + sent, sizeof(INPUT));
-    if (returnTo && sent && sent < count && SendInput(1, in + count - 1, sizeof(INPUT)) != 1) {
-        POINT now{};
-        if (GetCursorPos(&now) && std::abs(now.x - at.x) <= 2 && std::abs(now.y - at.y) <= 2)
-            SetCursorPos(returnTo->x, returnTo->y);
-    }
+    if (sent > 0 && sent < count) sent += SendInput(count - sent, in + sent, sizeof(INPUT));
+    if (sent == 2) sent += SendInput(1, &in[2], sizeof(INPUT));
     return sent >= 3;
 }
 
@@ -676,6 +821,8 @@ struct Veiled {
 std::mutex s_veilLock;
 std::vector<Veiled> s_veiled;
 std::atomic<bool> s_clicking{false};
+std::atomic<WPARAM> s_clickSerial{2};  // 1 和 2 留给 WM_APP_TRAY_PEEK 的展开请求
+bool s_hideOwed = false;  // 由最新一次点击负责把临时显示的任务栏藏回去
 
 std::wstring ClassOf(HWND h) {
     wchar_t cls[96] = L"";
@@ -739,12 +886,13 @@ bool IsVeiled(HWND h) {
     return false;
 }
 
-void UnveilAll() {
+void UnveilAll(WPARAM serial) {
     std::lock_guard<std::mutex> guard(s_veilLock);
-    if (s_clicking) return;  // 开始新点击和恢复透明度共用这把锁
+    if (s_clickSerial != serial) return;
     for (const Veiled& v : s_veiled) Unveil(v);
     if (!s_veiled.empty()) Log(L"托盘：点完了，任务栏和隐藏的图标放回不透明");
     s_veiled.clear();
+    s_hideOwed = false;
 }
 
 struct Job {
@@ -752,8 +900,8 @@ struct Job {
     bool right = false;
     bool overflowOnly = false;  // 只展开“隐藏的图标”
     TrayMenuAnchor anchor;
+    WPARAM serial = 0;
 };
-std::atomic<bool> s_hideOwed{false};  // 临时显示的任务栏还没藏回去时又点了一个：留给那一次点完再藏
 std::atomic<HWND> s_openMenu{nullptr};
 
 std::vector<HWND> TrayMenus() {
@@ -776,7 +924,8 @@ POINT TrayMenuPosition(const TrayMenuAnchor& anchor, const RECT& work, SIZE menu
 
 bool PlaceTrayMenu(HWND hwnd, const TrayMenuAnchor& anchor) {
     MONITORINFO monitor{sizeof(monitor)};
-    if (!GetMonitorInfoW(MonitorFromPoint(anchor.at, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+    if (!anchor.monitor || !GetMonitorInfoW(anchor.monitor, &monitor))
+        if (!GetMonitorInfoW(MonitorFromPoint(anchor.at, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
     constexpr UINT flags = SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER;
     int moves = 0;
     bool confirmed = false;
@@ -815,17 +964,20 @@ bool MenuAppearedNearClick(HWND menu, POINT trayPoint, POINT panelPoint) {
 // 窗口显示事件唤醒检查。定时检查也覆盖只报内部控件事件的程序。
 void CALLBACK WakeOnShow(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {}
 
-void WaitForTrayMenu(std::vector<HWND> seen, const Job& job, POINT trayPoint) {
+void WaitForTrayMenu(std::vector<HWND> seen, const Job& job, POINT trayPoint, TrayCursorReturn* cursor = nullptr) {
     const auto exe = Lower(job.app.exe);
     const auto name = FileName(job.app.exe);
     const ULONGLONG start = GetTickCount64();
     do {
+        if (cursor) cursor->Check();
         for (HWND menu : TrayMenus()) {
             if (std::find(seen.begin(), seen.end(), menu) != seen.end() ||
                 !MenuAppearedNearClick(menu, trayPoint, job.anchor.at) || !MenuBelongsToApp(menu, exe)) continue;
             seen.push_back(menu);
             s_openMenu = menu;
-            if (PlaceTrayMenu(menu, job.anchor)) {
+            const bool placed = PlaceTrayMenu(menu, job.anchor);
+            if (cursor) cursor->Check();
+            if (placed) {
                 Log(L"托盘：已确认 %ls 的菜单定位（%ls）", name.c_str(), ClassOf(menu).c_str());
                 return;
             }
@@ -838,10 +990,10 @@ void WaitForTrayMenu(std::vector<HWND> seen, const Job& job, POINT trayPoint) {
     if (!s_openMenu.load()) Log(L"托盘：%ls 右键后未识别到可定位的弹出菜单", name.c_str());
 }
 
-bool ClickAt(const RECT& rect, const Job& job) {
+bool ClickAt(const Button& button, const Job& job) {
     const bool placeMenu = job.right && job.anchor.edge >= 0 && !job.app.exe.empty();
     auto before = placeMenu ? TrayMenus() : std::vector<HWND>{};
-    const POINT target = Center(rect);
+    const POINT target = Center(button.rect);
     HWINEVENTHOOK hook = placeMenu ? SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, WakeOnShow,
                                                     0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNTHREAD) : nullptr;
     POINT saved{};
@@ -851,22 +1003,29 @@ bool ClickAt(const RECT& rect, const Job& job) {
         Log(L"托盘：读取不到光标坐标，无法右键 %ls", FileName(job.app.exe).c_str());
         return false;
     }
-    bool clicked = SendClick(target, job.right, job.right ? &saved : nullptr);
+    const bool invoked = job.right && job.app.exact && button.cls == L"SystemTray.NormalButton" && ShowContextMenu(button);
+    if (invoked) Log(L"托盘：通过系统接口打开 %ls 的上下文菜单", FileName(job.app.exe).c_str());
+    TrayCursorReturn cursor{saved, target, GetTickCount64() + 500, haveCursor};
+    bool clicked = invoked || SendClick(target, job.right, job.right ? &saved : nullptr);
+    if (job.right) cursor.Check();
     if (clicked && placeMenu) {
         // 只移动这次点击后出现、属于该应用的菜单。
-        WaitForTrayMenu(std::move(before), job, target);
+        WaitForTrayMenu(std::move(before), job, target, &cursor);
+    } else if (job.right && !invoked) {
+        Sleep(16);
+        cursor.Check();
     }
     if (hook) UnhookWinEvent(hook);
     if (!job.right && haveCursor) {
         if (clicked) Sleep(150);
-        SetCursorPos(saved.x, saved.y);
+        cursor.Check();
     }
     if (!clicked) Log(L"托盘：无法模拟点击 %ls", FileName(job.app.exe).c_str());
     return clicked;
 }
 
 void LaunchOnClickFailure(const Job& job) {
-    if (job.right || job.overflowOnly) return;
+    if (job.right || job.overflowOnly || job.app.exact) return;
     Log(L"托盘：找不到 %ls 的托盘图标，改成再启动一次它", job.app.name.c_str());
     auto exe = std::make_unique<std::wstring>(job.app.exe);
     if (PostMessageW(g_mainWnd, WM_APP_TRAY_LAUNCH, 0, reinterpret_cast<LPARAM>(exe.get()))) exe.release();
@@ -892,6 +1051,12 @@ void Collapse(IUIAutomation* uia, HWND tray) {
 
 // 返回是否在系统托盘里点到图标或展开了隐藏的图标。
 bool RunJob(const Job& job) {
+    if (job.right && g_mainWnd && job.app.iconId.hWnd == g_mainWnd) {
+        auto before = TrayMenus();
+        if (!PostMessageW(g_mainWnd, WM_APP_TRAY, 0, MAKELPARAM(WM_RBUTTONUP, job.app.iconId.uID))) return false;
+        if (job.anchor.edge >= 0) WaitForTrayMenu(std::move(before), job, job.anchor.at);
+        return true;
+    }
     Ref<IUIAutomation> uia;
     if (FAILED(CoCreateInstance(kClsidUIAutomation, nullptr, CLSCTX_INPROC_SERVER, kIidUIAutomation,
                                 reinterpret_cast<void**>(&uia.p))) || !uia.p) {
@@ -910,8 +1075,8 @@ bool RunJob(const Job& job) {
         if (!job.right) {
             std::vector<Button> inOverflow = ButtonsIn(uia.p, OverflowWindow());
             Names(L"隐藏的图标", inOverflow);
-            const Button* b = BestMatch(inOverflow, job.app, false);
-            if (!b) b = BestMatch(onTaskbar, job.app, false);
+            const Button* b = BestMatch(inOverflow, job.app, false, false);
+            if (!b) b = BestMatch(onTaskbar, job.app, false, false);
             if (b && Press(*b)) {
                 Log(L"托盘：调用了 %ls 的托盘图标", b->name.c_str());
                 return true;
@@ -919,9 +1084,9 @@ bool RunJob(const Job& job) {
         }
         // 任务栏露着、图标就在上面：直接点
         if (tray && IsWindowVisible(tray))
-            if (const Button* b = BestMatch(onTaskbar, job.app, true)) {
+            if (const Button* b = BestMatch(onTaskbar, job.app, true, false)) {
                 Log(L"托盘：点任务栏上的 %ls", b->name.c_str());
-                if (ClickAt(b->rect, job)) return true;
+                if (ClickAt(*b, job)) return true;
             }
     }
 
@@ -989,7 +1154,8 @@ bool RunJob(const Job& job) {
     if (job.overflowOnly) return true;
     std::vector<Button> inOverflow = ButtonsIn(uia.p, overflow);
     Names(L"展开后隐藏的图标", inOverflow);
-    if (const Button* b = BestMatch(inOverflow, job.app, true)) {
+    bool ambiguous = false;
+    if (const Button* b = BestMatch(inOverflow, job.app, true, true, &ambiguous)) {
         RECT r = b->rect;
         // 左键：展开以后按钮能“调用”了，先这样点，鼠标不用挪过去（Win10 的老式托盘“调用”不一定转给程序，照旧真点）
         if (!job.right && !LegacyTray() && Press(*b)) {
@@ -1001,13 +1167,13 @@ bool RunJob(const Job& job) {
         }
         Log(L"托盘：%ls隐藏图标里的 %ls（%ld,%ld - %ld,%ld）", job.right ? L"右键" : L"点", b->name.c_str(), r.left,
             r.top, r.right, r.bottom);
-        if (ClickAt(r, job)) return true;
+        if (ClickAt(*b, job)) return true;
     } else {
         Log(L"托盘：隐藏的图标里找不到 %ls", job.app.name.c_str());
     }
     // 这次展开的：趁还遮着收起来（ClickThread 等它收好再放回不透明），不然一放回就露出来
     if (expanded) Collapse(uia.p, tray);
-    LaunchOnClickFailure(job);
+    if (!ambiguous) LaunchOnClickFailure(job);
     return false;
 }
 
@@ -1019,62 +1185,61 @@ DWORD WINAPI ClickThread(LPVOID param) {
     bool clicked = RunJob(*job);
     HWND menu = s_openMenu.load();
     if (SUCCEEDED(co)) CoUninitialize();
-    s_clicking = false;
+    bool hideTaskbar;
+    {
+        std::lock_guard<std::mutex> guard(s_veilLock);
+        s_hideOwed = s_hideOwed || trayHidden;
+        hideTaskbar = s_hideOwed;
+        s_clicking = false;
+    }
+    auto current = [&] { return s_clickSerial == job->serial; };
     // 任务栏本来藏着：为了点隐藏的图标临时显示了，或者资源管理器展开隐藏的图标时自己把它显示了出来。
     // 点了的话等隐藏的图标和程序的菜单都关了，没点成就等这次展开的收起来，让主线程藏回去（不是本程序藏的、已经不用藏了的主线程不管）
-    bool owed = s_hideOwed.exchange(false);
-    if (trayHidden || owed) {
+    if (hideTaskbar) {
         // 点了：等隐藏的图标和程序的菜单都关了（最多 1 分钟）。没点成：等遮着的隐藏的图标收起来（最多 2 秒）
-        for (int i = 0; i < (clicked ? 600 : 20); ++i) {
+        for (int i = 0; current() && i < (clicked ? 600 : 20); ++i) {
             bool open = clicked ? OverflowShowing() || MenuShowing() || Tray_IsMenuWindow(menu)
                                 : OverflowShowing() && IsVeiled(OverflowWindow());
             if (!open) break;
             Sleep(100);
         }
-        if (s_clicking) {
-            s_hideOwed = true;
-        } else {
-            // 藏回去了再放回不透明。资源管理器收起隐藏的图标以后还可能自己把任务栏又显示出来：
-            // 藏好以后再遮半秒，冒出来就再藏（不是本程序藏的了就不管，马上放回）
-            for (int round = 0; round < 3 && !s_clicking; ++round) {
-                if (IsWindowVisible(tray) || round == 0) {  // 没显示出来也告诉主线程点完了（展开前记下的作废）
-                    if (round) Log(L"托盘：任务栏藏回去以后又被显示出来，遮着再藏一次");
-                    DWORD_PTR ours = 0;
-                    if (!SendMessageTimeoutW(g_mainWnd, WM_APP_TRAY_PEEK, 0, reinterpret_cast<LPARAM>(tray),
-                                             SMTO_ABORTIFHUNG, 1000, &ours) ||
-                        !ours)
-                        break;
-                    for (int i = 0; i < 20 && IsWindowVisible(tray); ++i) Sleep(50);
-                    if (IsWindowVisible(tray)) break;
-                }
-                if (!AnyVeiled()) break;  // 没遮（只是展开看看）：不用再等
-                int i = 0;
-                while (i < 10 && !IsWindowVisible(tray) && !s_clicking) {
-                    Sleep(50);
-                    ++i;
-                }
-                if (i == 10) break;  // 一直藏着
+        // 藏好以后再遮半秒，资源管理器自己把任务栏升上来时再藏。
+        for (int round = 0; round < 3 && current(); ++round) {
+            if (IsWindowVisible(tray) || round == 0) {
+                if (round) Log(L"托盘：任务栏藏回去以后又被显示出来，遮着再藏一次");
+                DWORD_PTR ours = 0;
+                if (!SendMessageTimeoutW(g_mainWnd, WM_APP_TRAY_PEEK, job->serial, reinterpret_cast<LPARAM>(tray),
+                                         SMTO_ABORTIFHUNG, 1000, &ours) ||
+                    !ours)
+                    break;
+                for (int i = 0; current() && i < 20 && IsWindowVisible(tray); ++i) Sleep(50);
+                if (IsWindowVisible(tray)) break;
             }
-            if (s_clicking) s_hideOwed = true;  // 等的时候又点了一个：留给那一次藏
+            if (!AnyVeiled()) break;  // 没遮（只是展开看看）：不用再等
+            int i = 0;
+            for (; current() && i < 10 && !IsWindowVisible(tray); ++i) Sleep(50);
+            if (i == 10) break;  // 一直藏着
         }
     } else {
-        for (int i = 0; AnyVeiled() && i < 600 && (OverflowShowing() || Tray_IsMenuWindow(menu)); ++i) Sleep(100);
+        for (int i = 0; current() && i < 600 && AnyVeiled() && (OverflowShowing() || Tray_IsMenuWindow(menu)); ++i)
+            Sleep(100);
     }
-    UnveilAll();  // 又点了一个时由那一次放回
+    UnveilAll(job->serial);
     return 0;
 }
 
 void StartJob(Job* job) {
-    {
-        std::lock_guard<std::mutex> guard(s_veilLock);
-        if (s_clicking.exchange(true)) {  // 上一次还没点完
-            delete job;
-            return;
-        }
-        s_openMenu = nullptr;
+    std::lock_guard<std::mutex> guard(s_veilLock);
+    if (s_clicking.exchange(true)) {  // 上一次还没点完
+        delete job;
+        return;
     }
+    s_openMenu = nullptr;
+    const WPARAM serial = std::max<WPARAM>(3, s_clickSerial + 1);
+    job->serial = serial;
     Fullscreen_QuietStartMenu();  // 展开的隐藏图标在前台时别把藏着的系统任务栏放出来
     if (HANDLE h = CreateThread(nullptr, 0, ClickThread, job, 0, nullptr)) {
+        s_clickSerial = serial;
         CloseHandle(h);
     } else {
         delete job;
@@ -1084,18 +1249,100 @@ void StartJob(Job* job) {
 
 }  // namespace
 
+bool Tray_IsCurrentCleanup(WPARAM serial) { return serial > 2 && s_clickSerial == serial && !s_clicking; }
+
 void Tray_Refresh() {
     if (s_loading.exchange(true)) return;
     if (HANDLE h = CreateThread(nullptr, 0, LoadThread, nullptr, 0, nullptr)) CloseHandle(h);
     else s_loading = false;
 }
 
+namespace {
+
+struct HiddenIdentity {
+    std::wstring stable;
+    std::wstring instance;
+
+    bool Matches(std::wstring_view saved) const {
+        const size_t split = saved.find(L'<');
+        if (split == std::wstring_view::npos) return false;
+        return (!instance.empty() && saved.substr(split + 1) == instance) ||
+               (!stable.empty() && saved.substr(0, split) == stable);
+    }
+};
+
+HiddenIdentity HideIdentity(const TrayApp& app) {
+    HiddenIdentity id;
+    const std::wstring path = Lower(app.exe) + L'|';
+    if (!IsEqualGUID(app.iconId.guidItem, GUID{})) {
+        wchar_t guid[40]{};
+        StringFromGUID2(app.iconId.guidItem, guid, ARRAYSIZE(guid));
+        id.stable = path + L"G|" + guid;
+    } else if (!app.trayRecord.empty()) {
+        // 一个注册表记录可能对应同一应用的多个窗口。能唯一定位时才按记录长期保存。
+        const auto count = std::count_if(s_apps.begin(), s_apps.end(), [&](const TrayApp& other) {
+            return other.trayRecord == app.trayRecord && _wcsicmp(other.exe.c_str(), app.exe.c_str()) == 0;
+        });
+        if (count <= 1) id.stable = path + L"R|" + app.trayRecord;
+    }
+    if (app.ownerStart && app.iconId.hWnd) {
+        id.instance = path + std::to_wstring(app.ownerStart) + L'|' +
+                      std::to_wstring(reinterpret_cast<UINT_PTR>(app.iconId.hWnd)) + L'|' +
+                      std::to_wstring(app.iconId.uID);
+    }
+    return id;
+}
+
+}  // namespace
+
 std::vector<TrayApp> Tray_Hidden() {
     std::lock_guard<std::mutex> guard(s_lock);
     std::vector<TrayApp> hidden;
-    for (const TrayApp& app : s_apps)
-        if (!app.promoted) hidden.push_back(app);
+    for (const TrayApp& app : s_apps) {
+        if (app.promoted) continue;
+        if (!g_settings.hiddenTrayIcons.empty()) {
+            const auto id = HideIdentity(app);
+            if (std::any_of(g_settings.hiddenTrayIcons.begin(), g_settings.hiddenTrayIcons.end(),
+                            [&](const std::wstring& key) { return id.Matches(key); })) continue;
+        }
+        hidden.push_back(app);
+    }
     return hidden;
+}
+
+bool Tray_SameIcon(const TrayApp& first, const TrayApp& second) {
+    return first.promoted == second.promoted && first.exe == second.exe && first.ownerPid == second.ownerPid &&
+           first.ownerStart == second.ownerStart &&
+           first.iconId.cbSize == second.iconId.cbSize && SameIconId(first, second);
+}
+
+bool Tray_HideIcon(const TrayApp& app) {
+    auto hidden = g_settings.hiddenTrayIcons;
+    HiddenIdentity id;
+    {
+        std::lock_guard<std::mutex> guard(s_lock);
+        id = HideIdentity(app);
+    }
+    if (id.stable.empty() && id.instance.empty()) return false;
+    if (std::any_of(hidden.begin(), hidden.end(), [&](const std::wstring& key) { return id.Matches(key); })) return false;
+    hidden.push_back(id.stable + L'<' + id.instance);
+    return SaveHiddenTrayIcons(std::move(hidden));
+}
+
+std::optional<TrayApp> Tray_UndoHide() {
+    auto hidden = g_settings.hiddenTrayIcons;
+    if (hidden.empty()) return std::nullopt;
+    TrayApp app;
+    {
+        std::lock_guard<std::mutex> guard(s_lock);
+        auto found = std::find_if(s_apps.begin(), s_apps.end(), [&](const TrayApp& item) {
+            return !item.promoted && HideIdentity(item).Matches(hidden.back());
+        });
+        if (found != s_apps.end()) app = *found;
+    }
+    hidden.pop_back();
+    if (!SaveHiddenTrayIcons(std::move(hidden))) return std::nullopt;
+    return app;
 }
 
 void Tray_Click(const TrayApp& app, bool right, TrayMenuAnchor anchor) { StartJob(new Job{app, right, false, anchor}); }

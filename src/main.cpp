@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cwchar>
 #include <exception>
+#include <mutex>
 
 namespace app {
 
@@ -231,7 +232,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_APP_TRAY_PEEK:
-            return Fullscreen_PeekTaskbar(reinterpret_cast<HWND>(lParam), static_cast<int>(wParam)) ? 1 : 0;
+            if (wParam == 1 || wParam == 2)
+                return Fullscreen_PeekTaskbar(reinterpret_cast<HWND>(lParam), static_cast<int>(wParam)) ? 1 : 0;
+            return Tray_IsCurrentCleanup(wParam) && Fullscreen_PeekTaskbar(reinterpret_cast<HWND>(lParam), 0) ? 1 : 0;
 
         case WM_DISPLAYCHANGE:
             DesktopIcons_DisplayChanged();
@@ -295,6 +298,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == s_msgTaskbarCreated && s_msgTaskbarCreated) {
         AddTrayIcon();  // 资源管理器重启后托盘图标需要重新添加
         Fullscreen_OnTaskbarCreated();
+        Tray_Refresh();
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -329,23 +333,26 @@ std::wstring SettingsDir() {
 
 std::wstring SettingsFile() { return SettingsDir() + L"\\settings.ini"; }
 
+namespace {
+
+std::mutex s_settingsFileLock;  // 导入替换整个文件时，保留桌面图标线程写入的恢复状态。
+
 // WritePrivateProfileString 新建的文件是 ANSI 编码，系统代码页以外的字符（比如英文版 Windows 上中文名字的程序）
 // 会存成“?”。先建好一个带 UTF-16 BOM 的文件，之后的读写就都按 Unicode；旧版本留下的 ANSI 文件转换一次
-void EnsureUnicodeIni() {
-    CreateDirectoryW(SettingsDir().c_str(), nullptr);
+bool EnsureUnicodeIni(const std::wstring& file) {
     // 已经是 Unicode 的（几乎每次）只读开头两个字节，别独占打开：别的线程可能正在写它
-    HANDLE peek = CreateFileW(SettingsFile().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    HANDLE peek = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (peek != INVALID_HANDLE_VALUE) {
         unsigned char bom[2] = {};
         DWORD got = 0;
         bool unicode = ReadFile(peek, bom, 2, &got, nullptr) && got == 2 && bom[0] == 0xFF && bom[1] == 0xFE;
         CloseHandle(peek);
-        if (unicode) return;
+        if (unicode) return true;
     }
-    HANDLE h = CreateFileW(SettingsFile().c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+    HANDLE h = CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER size = {};
     std::string bytes;
     bool ok = GetFileSizeEx(h, &size) && size.QuadPart < (1 << 20);
@@ -371,11 +378,19 @@ void EnsureUnicodeIni() {
             MultiByteToWideChar(codePage, 0, bytes.data() + skip, length, &text[1], n);
         }
         DWORD written = 0;
-        SetFilePointer(h, 0, nullptr, FILE_BEGIN);
-        if (WriteFile(h, text.data(), static_cast<DWORD>(text.size() * sizeof(wchar_t)), &written, nullptr))
-            SetEndOfFile(h);
+        const DWORD count = static_cast<DWORD>(text.size() * sizeof(wchar_t));
+        ok = SetFilePointer(h, 0, nullptr, FILE_BEGIN) == 0 &&
+             WriteFile(h, text.data(), count, &written, nullptr) && written == count && SetEndOfFile(h);
     }
     CloseHandle(h);
+    return ok;
+}
+
+}  // namespace
+
+void EnsureUnicodeIni() {
+    CreateDirectoryW(SettingsDir().c_str(), nullptr);
+    EnsureUnicodeIni(SettingsFile());
 }
 
 namespace {
@@ -737,6 +752,32 @@ void SaveSideBars(const Settings& st, const std::wstring& file) {
 
 }  // namespace
 
+namespace {
+constexpr wchar_t kHiddenTrayKey[] = L"HiddenTrayIcons";
+constexpr const wchar_t* kLegacyTrayFilterKeys[] = {L"TrayFilter", L"TrayApps"};
+constexpr size_t kHiddenTrayLimit = 32768;
+
+bool WriteHiddenTrayIcons(const std::vector<std::wstring>& icons, const std::wstring& file) {
+    std::wstring text;
+    for (const auto& icon : icons) {
+        if (!text.empty()) text += L'>';
+        text += icon;
+    }
+    return text.size() < kHiddenTrayLimit - 1 &&
+           WritePrivateProfileStringW(L"General", kHiddenTrayKey, text.c_str(), file.c_str()) != FALSE;
+}
+}  // namespace
+
+bool SaveHiddenTrayIcons(std::vector<std::wstring> icons) {
+    EnsureUnicodeIni();
+    if (!WriteHiddenTrayIcons(icons, SettingsFile())) {
+        Log(L"托盘：无法保存拖出隐藏的图标");
+        return false;
+    }
+    g_settings.hiddenTrayIcons = std::move(icons);
+    return true;
+}
+
 void LoadSettings() {
     EnsureUnicodeIni();
     std::wstring f = SettingsFile();
@@ -869,6 +910,18 @@ void LoadSettings() {
     };
     loadList(L"ExcludeApps", g_settings.excludeApps);
     loadList(L"IncludeApps", g_settings.includeApps);
+    g_settings.hiddenTrayIcons.clear();
+    DWORD hiddenLen = GetPrivateProfileStringW(L"General", kHiddenTrayKey, L"", buf.data(),
+                                              static_cast<DWORD>(buf.size()), f.c_str());
+    if (hiddenLen < buf.size() - 1) {
+        const std::wstring hidden(buf.data(), hiddenLen);
+        for (size_t begin = 0; begin < hidden.size();) {
+            size_t end = hidden.find(L'>', begin);
+            if (end == std::wstring::npos) end = hidden.size();
+            if (end > begin) g_settings.hiddenTrayIcons.push_back(hidden.substr(begin, end - begin));
+            begin = end + 1;
+        }
+    }
     // 不隐藏任务栏的屏幕（MonitorKey），用 ; 隔开
     GetPrivateProfileStringW(L"General", L"NoHideScreens", L"", buf.data(), static_cast<DWORD>(buf.size()), f.c_str());
     g_settings.noHideScreens.clear();
@@ -941,6 +994,7 @@ void SaveSettings() {
     WritePrivateProfileStringW(L"General", L"FlashAlert", g_settings.flashAlert ? L"1" : L"0", f.c_str());
     WritePrivateProfileStringW(L"General", L"EdgePopup", g_settings.edgePopup ? L"1" : L"0", f.c_str());
     WritePrivateProfileStringW(L"General", L"TrayStyle", std::to_wstring(g_settings.trayStyle).c_str(), f.c_str());
+    for (const wchar_t* key : kLegacyTrayFilterKeys) WritePrivateProfileStringW(L"General", key, nullptr, f.c_str());
     WritePrivateProfileStringW(L"General", L"PopupScale", std::to_wstring(g_settings.popupScale).c_str(), f.c_str());
     WritePrivateProfileStringW(L"General", L"PopupEdge", std::to_wstring(g_settings.popupEdge).c_str(), f.c_str());
     WritePrivateProfileStringW(L"General", L"PopupAlign", std::to_wstring(g_settings.popupAlign).c_str(), f.c_str());
@@ -977,6 +1031,7 @@ void SaveSettings() {
     saveList(L"ExcludeApps", g_settings.excludeApps);
     saveList(L"IncludeApps", g_settings.includeApps);
     saveList(L"NoHideScreens", g_settings.noHideScreens);
+    WriteHiddenTrayIcons(g_settings.hiddenTrayIcons, f);
     std::wstring places;
     for (const ScreenPlace& p : g_settings.screens)
         places += (places.empty() ? L"" : L";") + p.key + L"|" + std::to_wstring(p.edge) + L"|" + std::to_wstring(p.align) +
@@ -1023,6 +1078,51 @@ bool SectionExists(const wchar_t* section, const std::wstring& file) {
     return GetPrivateProfileSectionW(section, buf, ARRAYSIZE(buf), file.c_str()) > 0;
 }
 
+// 暂存文件与目标位于同一目录，完成全部写入后再替换，避免半途失败时丢掉原文件。
+class StagedIni {
+public:
+    explicit StagedIni(const std::wstring& path) {
+        wchar_t full[MAX_PATH]{};
+        wchar_t* name = nullptr;
+        const DWORD len = GetFullPathNameW(path.c_str(), ARRAYSIZE(full), full, &name);
+        if (!len || len >= ARRAYSIZE(full) || !name) return;
+        target_ = full;
+        *name = L'\0';
+        if (!GetTempFileNameW(full, L"tbp", 0, temp_)) temp_[0] = L'\0';
+    }
+
+    ~StagedIni() { if (*temp_) DeleteFileW(temp_); }
+    StagedIni(const StagedIni&) = delete;
+    StagedIni& operator=(const StagedIni&) = delete;
+
+    const wchar_t* Path() const { return temp_; }
+
+    bool Commit() {
+        if (!MoveFileExW(temp_, target_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return false;
+        temp_[0] = L'\0';
+        return true;
+    }
+
+private:
+    std::wstring target_;
+    wchar_t temp_[MAX_PATH]{};
+};
+
+bool IsSameIni(const std::wstring& a, const std::wstring& b) {
+    if (_wcsicmp(a.c_str(), b.c_str()) == 0) return true;
+    auto identity = [](const std::wstring& path, BY_HANDLE_FILE_INFORMATION& info) {
+        HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        const BOOL ok = GetFileInformationByHandle(file, &info);
+        CloseHandle(file);
+        return ok != FALSE;
+    };
+    BY_HANDLE_FILE_INFORMATION x{}, y{};
+    return identity(a, x) && identity(b, y) && x.dwVolumeSerialNumber == y.dwVolumeSerialNumber &&
+           x.nFileIndexHigh == y.nFileIndexHigh && x.nFileIndexLow == y.nFileIndexLow;
+}
+
 }  // namespace
 
 std::vector<int> LookPresets() {
@@ -1060,23 +1160,20 @@ void DeleteLookPreset(int slot) {
 }
 
 bool ExportSettings(const std::wstring& path) {
+    const std::wstring f = SettingsFile();
+    if (IsSameIni(path, f)) return false;
+    StagedIni staged(path);
+    if (!*staged.Path() || !EnsureUnicodeIni(staged.Path())) return false;
     SaveSettings();
-    // 新建一个 UTF-16 的文件，再把 [General] 和外观方案各节抄过去（[State] 是程序自己记的状态，不导出）
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    const wchar_t bom = 0xFEFF;
-    DWORD written = 0;
-    bool ok = WriteFile(h, &bom, sizeof(bom), &written, nullptr) && written == sizeof(bom);
-    CloseHandle(h);
-    if (!ok) return false;
-    std::wstring f = SettingsFile();
+    // [State] 是本机运行状态，只备份 [General] 和外观方案。
     std::vector<wchar_t> buf(65536);
     std::vector<std::wstring> sections = {L"General"};
     for (int slot : LookPresets()) sections.push_back(LookSection(slot));
     for (const std::wstring& section : sections) {
         DWORD n = GetPrivateProfileSectionW(section.c_str(), buf.data(), static_cast<DWORD>(buf.size()), f.c_str());
-        if (n > 0 && !WritePrivateProfileSectionW(section.c_str(), buf.data(), path.c_str())) return false;
+        if (!n || n == buf.size() - 2 || !WritePrivateProfileSectionW(section.c_str(), buf.data(), staged.Path())) return false;
     }
+    if (!staged.Commit()) return false;
     Log(L"导出了设置：%ls", path.c_str());
     return true;
 }
@@ -1085,49 +1182,71 @@ bool ImportSettings(const std::wstring& path) {
     std::vector<wchar_t> buf(65536);
     DWORD n = GetPrivateProfileSectionW(L"General", buf.data(), static_cast<DWORD>(buf.size()), path.c_str());
     if (n == 0 || n == buf.size() - 2) return false;  // 没有设置或设置节太长、已被截断
-    EnsureUnicodeIni();
-    std::wstring f = SettingsFile();
+    const std::wstring active = SettingsFile();
+    if (IsSameIni(path, active)) {
+        LoadSettings();
+        ApplySettings();
+        return true;
+    }
+    CreateDirectoryW(SettingsDir().c_str(), nullptr);
+    std::unique_lock<std::mutex> lock(s_settingsFileLock);
+    StagedIni staged(active);
+    const wchar_t* f = staged.Path();
+    if (!*f || (!CopyFileW(active.c_str(), f, FALSE) && GetLastError() != ERROR_FILE_NOT_FOUND) ||
+        !EnsureUnicodeIni(f)) return false;
+    auto write = [f](const std::wstring& key, const wchar_t* value = nullptr) {
+        return WritePrivateProfileStringW(L"General", key.c_str(), value, f) != FALSE;
+    };
     for (int side : {kSideLeft, kSideRight}) {
         for (const wchar_t* key : kSideLookKeys)
-            WritePrivateProfileStringW(L"General", EdgeKey(side, key).c_str(), nullptr, f.c_str());
-        WritePrivateProfileStringW(L"General", EdgeKey(side, L"SavedLayout").c_str(), nullptr, f.c_str());
+            if (!write(EdgeKey(side, key))) return false;
+        if (!write(EdgeKey(side, L"SavedLayout"))) return false;
     }
     for (const wchar_t* key : {L"SideSavedLayout", L"SecondAlign", L"SecondOffset", L"SecondLength", L"SecondRadius"})
-        WritePrivateProfileStringW(L"General", key, nullptr, f.c_str());
+        if (!write(key)) return false;
     // 旧版本导出的没有侧边那份：先删掉现在的，读的时候跟着导入的底部
     // 音量、亮度分开的开关也是：旧版本导出的只有 ShowLevels，删掉现在的才会照它
     for (const ModuleKey& k : kModuleSetKeys) {
-        WritePrivateProfileStringW(L"General", SideKey(k.key).c_str(), nullptr, f.c_str());
-        if (k.oldKey) WritePrivateProfileStringW(L"General", k.key, nullptr, f.c_str());
+        if (!write(SideKey(k.key)) || (k.oldKey && !write(k.key))) return false;
     }
-    WritePrivateProfileStringW(L"General", SideKey(L"ModuleOrder").c_str(), nullptr, f.c_str());
-    WritePrivateProfileStringW(L"General", L"ModuleScale", nullptr, f.c_str());
-    WritePrivateProfileStringW(L"General", SideKey(L"ModuleScale").c_str(), nullptr, f.c_str());
-    WritePrivateProfileStringW(L"General", L"FreeLayout", nullptr, f.c_str());
-    WritePrivateProfileStringW(L"General", SideKey(L"FreeLayout").c_str(), nullptr, f.c_str());
+    if (!write(SideKey(L"ModuleOrder"))) return false;
+    for (const wchar_t* key : {L"ModuleScale", L"FreeLayout"})
+        if (!write(key) || !write(SideKey(key))) return false;
     for (const AppModuleKey& k : kAppModuleKeys) {
-        WritePrivateProfileStringW(L"General", k.key, nullptr, f.c_str());
-        WritePrivateProfileStringW(L"General", SideKey(k.key).c_str(), nullptr, f.c_str());
+        if (!write(k.key) || !write(SideKey(k.key))) return false;
     }
     // 快捷键也先删掉：旧版本导出的没有后加的几个，留着现在的可能和导入的撞上
     for (const wchar_t* key : kHotkeyKeys)
         for (const wchar_t* suffix : {L"", L"Hold", L"HoldMs"})
-            WritePrivateProfileStringW(L"General", (std::wstring(key) + suffix).c_str(), nullptr, f.c_str());
+            if (!write(std::wstring(key) + suffix)) return false;
+    // 旧备份可能有应用筛选或没有拖拽隐藏记录。
+    for (const wchar_t* key : kLegacyTrayFilterKeys)
+        if (!write(key)) return false;
+    if (!write(kHiddenTrayKey)) return false;
     for (const wchar_t* p = buf.data(); *p; p += wcslen(p) + 1) {
         std::wstring line = p;
         size_t eq = line.find(L'=');
         if (eq == std::wstring::npos || eq == 0) continue;
         std::wstring key = line.substr(0, eq);
+        if (std::any_of(std::begin(kLegacyTrayFilterKeys), std::end(kLegacyTrayFilterKeys),
+                        [&](const wchar_t* legacy) { return _wcsicmp(key.c_str(), legacy) == 0; }))
+            continue;
         // 以管理员身份运行要配合计划任务、UAC，诊断日志是排查问题时临时开的：都跟着这台电脑，不导入
         if (_wcsicmp(key.c_str(), L"RunAsAdmin") == 0 || _wcsicmp(key.c_str(), L"DebugLog") == 0) continue;
-        WritePrivateProfileStringW(L"General", key.c_str(), line.substr(eq + 1).c_str(), f.c_str());
+        if (!write(key, line.c_str() + eq + 1)) return false;
     }
     for (int slot = 1; slot <= kMaxLookPresets; ++slot) {  // 外观方案整个换成文件里的
         std::wstring section = LookSection(slot);
-        WritePrivateProfileStringW(section.c_str(), nullptr, nullptr, f.c_str());
         DWORD len = GetPrivateProfileSectionW(section.c_str(), buf.data(), static_cast<DWORD>(buf.size()), path.c_str());
-        if (len > 0) WritePrivateProfileSectionW(section.c_str(), buf.data(), f.c_str());
+        if (len == buf.size() - 2) return false;
+        if (len > 0) {
+            if (!WritePrivateProfileSectionW(section.c_str(), buf.data(), f)) return false;
+        } else if (!WritePrivateProfileStringW(section.c_str(), nullptr, nullptr, f)) {
+            return false;
+        }
     }
+    if (!staged.Commit()) return false;
+    lock.unlock();
     LoadSettings();
     ApplySettings();
     Log(L"导入了设置：%ls", path.c_str());
@@ -1141,6 +1260,12 @@ bool GetRestoreAutoHideFlag() {
 void SetRestoreAutoHideFlag(bool value) {
     EnsureUnicodeIni();
     WritePrivateProfileStringW(L"State", L"RestoreAutoHide", value ? L"1" : L"0", SettingsFile().c_str());
+}
+
+void SetDesktopIconsHiddenFlag(bool hidden) {
+    std::lock_guard<std::mutex> guard(s_settingsFileLock);
+    EnsureUnicodeIni();
+    WritePrivateProfileStringW(L"State", L"DesktopIconsHidden", hidden ? L"1" : nullptr, SettingsFile().c_str());
 }
 
 namespace {
