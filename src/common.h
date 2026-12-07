@@ -212,6 +212,7 @@ ScreenPlace* FindScreenPlace(std::vector<ScreenPlace>& list, const std::wstring&
 void PopupPlaceFor(HMONITOR monitor, int& edge, int& align, int& offset);
 // 系统的强调色：深色时用浅一些的，浅色时用深一些的（和系统的开关一样）。读不到时是默认的蓝色
 Gdiplus::Color SystemAccent(bool light);
+void InvalidateSystemAccent();
 float ColorLuma(COLORREF c);  // 0 – 255
 
 constexpr int kMinPopupScale = 50;
@@ -332,9 +333,10 @@ void DesktopIcons_UpdateMoved();        // 主线程，离开桌面或要关自�
 void DesktopIcons_WaitUpdated(DWORD ms);  // 关自动隐藏之前：等上面那次读完
 void DesktopIcons_AbandonUpdates();       // 马上要关自动隐藏：还没读完的不用了（读到的可能是重新排过的位置）
 void DesktopIcons_Cover();             // 主线程，要回到桌面了（要关自动隐藏）：图标还藏着的话把桌面的照片重新垫好
-void DesktopIcons_RevealLater();       // 主线程，自动隐藏刚关掉：图标排回原位就显示出来（打开前藏起来了的话）
 void DesktopIcons_Recover();           // 上次藏起的桌面图标没显示回来（被强行结束）：现在显示
-void DesktopIcons_DisplayChanged();    // 主线程，显示器变了（WM_DISPLAYCHANGE）：接上了第二块屏的话藏着的图标马上显示
+void DesktopIcons_RecoverLayout();     // 任务栏恢复后，从本机记录接回未完成的桌面图标布局
+void DesktopIcons_PreserveRecoveryOnShutdown();  // Windows 关机时保留记录，等下次启动确认
+void DesktopIcons_DisplayChanged();    // 主线程，显示配置变化时撤掉照片并显示桌面图标
 // 一直隐藏任务栏时自动隐藏一直开着、桌面一直要用，不藏图标（位置照样记、照样摆回去）；藏着的马上显示
 void DesktopIcons_KeepShown(bool keep);
 void DesktopIcons_LogWindows();        // 主线程定时，诊断：桌面那几层窗口变了就记一行
@@ -508,6 +510,7 @@ void Popup_Preview(int percent, int edge, int align, bool hold);
 // 预览用的外观。在 Popup_Preview 之前调用，预览开着时马上换上
 struct PopupLook {
     int style = kGlassLiquid;  // GlassStyle
+    int theme = kThemeSystem;
     bool light = false;        // 浅色玻璃（自定义底色时按底色的深浅定）
     int transparency = kDefaultGlassTransparency;
     int radius = 22;  // 底栏圆角

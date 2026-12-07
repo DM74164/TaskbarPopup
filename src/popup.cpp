@@ -16,6 +16,8 @@
 // 材质有液态玻璃和 Win11 原版（平的亚克力，细边框，高亮块是平的，字更清楚），圆角大小在设置里调。
 #include "common.h"
 
+#include <imm.h>
+
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -31,6 +33,7 @@ namespace {
 
 constexpr wchar_t kClassName[] = L"TaskbarPopupMini";
 constexpr UINT_PTR kTimerClock = 2;
+constexpr UINT_PTR kTimerIme = 13;
 constexpr UINT_PTR kTimerThumb = 3;  // 缩略图延迟出现 / 消失
 constexpr UINT kThumbShowMs = 400;
 constexpr UINT kThumbHideMs = 260;   // 给鼠标留出从图标移到缩略图的时间
@@ -198,6 +201,8 @@ HWND s_keepPrevForeground = nullptr;  // 换到下一块屏幕重新弹出：收
 RECT s_bounds = {};  // 弹窗摆放的范围：任务栏露着时是工作区，藏起来时是整块屏幕
 int s_trayRowMax = 8;  // 一行大图标时托盘图标最多同时显示几个（竖排时屏幕放不下就少显示几个）
 float s_scale = 1.0f;
+float s_monitorScale = 1.0f;
+bool s_dpiPending = false;
 Layout s_L = {};
 int s_width = 0, s_height = 0;
 POINT s_pos = {};   // 窗口在屏幕上的位置
@@ -421,7 +426,6 @@ BatteryInfo s_battery;
 std::shared_ptr<Bitmap> s_coverFrom;  // 缩好的封面是从哪张来的
 std::unique_ptr<Bitmap> s_coverScaled;  // 按这次的缩放缩好的封面，画的时候不用再缩
 float s_drawK = 1;  // 正在画的模块放大了几倍（封面按画出来的大小缩，免得再放大一次变糊）
-HWND s_imeTarget = nullptr;   // 显示的是哪个窗口的输入法（弹出前的前台窗口）
 int s_hoverExtra = kExtraNone;
 
 // 鼠标停在屏幕边上弹出
@@ -458,9 +462,11 @@ double s_pillStart = 0;
 float Px(float dip) { return dip * s_scale; }
 
 // 显示器的缩放比例再乘上设置里的迷你任务栏大小
-float PopupScale(HMONITOR monitor) {
-    return MonitorScale(monitor) * (s_preview ? s_previewPercent : LayoutScale()) / 100.0f;
+float ScaleForDpi(float monitorScale) {
+    return monitorScale * (s_preview ? s_previewPercent : LayoutScale()) / 100.0f;
 }
+
+float PopupScale(HMONITOR monitor) { return ScaleForDpi(MonitorScale(monitor)); }
 
 bool Win11Style() { return s_glass.Style() == kGlassWin11; }
 
@@ -593,13 +599,24 @@ const wchar_t* const kWeekdays[7] = {L"周日", L"周一", L"周二", L"周三",
 
 // 时钟的文字：第一行时间，下面是日期和星期（横排时写在同一行；竖排时面板窄，日期只写月和日，星期另起一行）
 std::wstring ClockText(const SYSTEMTIME& st) {
-    wchar_t text[64];
-    if (s_look.clockSeconds) swprintf(text, 64, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
-    else swprintf(text, 64, L"%02d:%02d", st.wHour, st.wMinute);
+    wchar_t text[128]{};
+    wchar_t shortTime[128]{};
+    const wchar_t* timeFormat = nullptr;
+    if (!s_look.clockSeconds &&
+        GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SSHORTTIME, shortTime, ARRAYSIZE(shortTime)))
+        timeFormat = shortTime;
+    const DWORD flags = s_look.clockSeconds || timeFormat ? 0 : TIME_NOSECONDS;
+    if (!GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, flags, &st, timeFormat, text, ARRAYSIZE(text))) {
+        if (s_look.clockSeconds) swprintf(text, ARRAYSIZE(text), L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+        else swprintf(text, ARRAYSIZE(text), L"%02d:%02d", st.wHour, st.wMinute);
+    }
     std::wstring clock = text, below;
     if (s_look.clockDate) {
-        if (Vertical()) swprintf(text, 64, L"%d/%d", st.wMonth, st.wDay);
-        else swprintf(text, 64, L"%d/%d/%d", st.wYear, st.wMonth, st.wDay);
+        if (!GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, Vertical() ? DATE_MONTHDAY : DATE_SHORTDATE, &st, nullptr, text,
+                             ARRAYSIZE(text), nullptr)) {
+            if (Vertical()) swprintf(text, ARRAYSIZE(text), L"%d/%d", st.wMonth, st.wDay);
+            else swprintf(text, ARRAYSIZE(text), L"%d/%d/%d", st.wYear, st.wMonth, st.wDay);
+        }
         below = text;
     }
     if (s_look.clockWeekday) below += (below.empty() ? L"" : Vertical() ? L"\n" : L" ") + std::wstring(Tr(kWeekdays[st.wDayOfWeek % 7]));
@@ -612,7 +629,8 @@ Font ClockFont() { return Font(s_fontFamily.get(), Px(11.5f), FontStyleRegular, 
 void ClockSize(float& w, float& h) {
     SYSTEMTIME st;
     GetLocalTime(&st);
-    st.wHour = st.wMinute = st.wSecond = 0;
+    st.wHour = 10;
+    st.wMinute = st.wSecond = 0;
     std::wstring text = ClockText(st);
     int lines = 1 + static_cast<int>(std::count(text.begin(), text.end(), L'\n'));
     h = Px(14) * lines + Px(12);  // 两行时 40
@@ -623,7 +641,11 @@ void ClockSize(float& w, float& h) {
     StringFormat format(StringFormatFlagsNoWrap);
     RectF measured;
     g.MeasureString(text.c_str(), -1, &font, PointF(0, 0), &format, &measured);
-    w = std::max(lines > 1 ? Px(72) : Px(56), measured.Width + Px(12));
+    st.wHour = 22;
+    text = ClockText(st);
+    RectF evening;
+    g.MeasureString(text.c_str(), -1, &font, PointF(0, 0), &format, &evening);
+    w = std::max(lines > 1 ? Px(72) : Px(56), std::max(measured.Width, evening.Width) + Px(12));
 }
 
 // 调节条：胶囊样式的横排时单独放在图标那一行（算模块），别的在下面那一行（横排）或最下面那块（侧边）
@@ -2905,11 +2927,19 @@ void DrawContent(Graphics& g) {
                 std::wstring clock = ClockText(st);
                 RectF clockRect = vertical ? RectF(L.colX - L.pad, L.clockY, L.tile + 2 * L.pad, L.clockH)
                                            : RectF(L.clockX, L.tileY, L.clockW, L.tile);
-                // 不自动换行：有些大小下日期刚好比时钟那块宽一点点，会被折成两行
-                StringFormat clockFormat(StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
+                // 系统地区格式可能较长，窄侧栏按实际宽度缩小字符。
+                StringFormat clockFormat(StringFormatFlagsNoWrap);
                 clockFormat.SetAlignment(StringAlignmentCenter);
                 clockFormat.SetLineAlignment(StringAlignmentCenter);
-                DrawLabel(g, clock.c_str(), smallFont, clockRect, clockFormat, Colors().text);
+                RectF measured;
+                g.MeasureString(clock.c_str(), -1, &smallFont, PointF(0, 0), &clockFormat, &measured);
+                if (measured.Width > clockRect.Width && clockRect.Width > 0) {
+                    Font fitted(s_fontFamily.get(), smallFont.GetSize() * clockRect.Width / measured.Width, FontStyleRegular,
+                                UnitPixel);
+                    DrawLabel(g, clock.c_str(), fitted, clockRect, clockFormat, Colors().text);
+                } else {
+                    DrawLabel(g, clock.c_str(), smallFont, clockRect, clockFormat, Colors().text);
+                }
                 break;
             }
             case kModVolume:
@@ -3550,6 +3580,7 @@ void HideNow() {
     s_drag = kNone;
     if (GetCapture() == s_hwnd) ReleaseCapture();
     KillTimer(s_hwnd, kTimerClock);
+    KillTimer(s_hwnd, kTimerIme);
     StopMediaLeave();
     StopLive();
     ShowWindow(s_hwnd, SW_HIDE);
@@ -3572,7 +3603,7 @@ bool s_scaleLayout = false;
     X(s_hwnd) X(s_multiBar) X(s_placed) X(s_frameSeq) X(s_items) X(s_allItems) X(s_filter)\
     X(s_lockedItemsW) X(s_tileGrow) X(s_holderRoom) X(s_keyNav) X(s_menuOpen) X(s_lastMouse)\
     X(s_thumbWant) X(s_thumbIdx) X(s_prevForeground) X(s_keepPrevForeground) X(s_bounds)\
-    X(s_trayRowMax) X(s_scale) X(s_L) X(s_width) X(s_height) X(s_pos)\
+    X(s_trayRowMax) X(s_scale) X(s_monitorScale) X(s_dpiPending) X(s_L) X(s_width) X(s_height) X(s_pos)\
     X(s_first) X(s_visible) X(s_hover) X(s_sel) X(s_open) X(s_preview)\
     X(s_previewPercent) X(s_previewAlign) X(s_previewEdge) X(s_previewLook) X(s_look) X(s_edge)\
     X(s_align) X(s_offset) X(s_shownAt) X(s_editing) X(s_resize) X(s_resizeFrom)\
@@ -3593,7 +3624,7 @@ bool s_scaleLayout = false;
     X(s_trayIdleAt) X(s_trayHot) X(s_trayRefocused) X(s_radioCount) X(s_radioIds) X(s_radioRects)\
     X(s_radio) X(s_hoverRadio) X(s_radioFailed) X(s_radioPolls) X(s_showMedia) X(s_showIme)\
     X(s_showBattery) X(s_mediaOpen) X(s_mediaFrom) X(s_mediaStart) X(s_mediaLeaving) X(s_media)\
-    X(s_ime) X(s_battery) X(s_coverFrom) X(s_coverScaled) X(s_drawK) X(s_imeTarget)\
+    X(s_ime) X(s_battery) X(s_coverFrom) X(s_coverScaled) X(s_drawK)\
     X(s_hoverExtra) X(s_edgeSince) X(s_edgeArmed) X(s_hoverOpen) X(s_hoverAwayAt) X(s_compact)\
     X(s_startPending) X(s_followStart) X(s_startMode) X(s_startSeen) X(s_startTyped) X(s_startAt) X(s_startClosedAt)\
     X(s_glass) X(s_base) X(s_baseValid) X(s_canvasDC) X(s_canvas) X(s_canvasOld)\
@@ -3680,6 +3711,70 @@ RECT PanelRectAt(const Layout& L, POINT o) {
 
 RECT PeerRect(int panel) { return PanelRectAt(s_panels[panel].v_s_L, s_panels[panel].v_s_pos); }
 
+RECT PanelBounds(const MONITORINFO& mi, float scale) {
+    RECT bounds = Taskbar_IsShownOn(s_monitor) ? mi.rcWork : mi.rcMonitor;
+    if (!Vertical()) return bounds;
+    if (s_placed == kEdgeAll) {
+        LONG middle = bounds.left + (bounds.right - bounds.left) / 2;
+        if (s_edge == kEdgeLeft) bounds.right = middle;
+        else bounds.left = middle;
+    }
+    // 底栏开着时，两个侧栏都放在底栏上方。
+    for (int panel : kPanelSlots) {
+        if (panel == s_cur) continue;
+        const PanelVars& peer = s_panels[panel];
+        if (!peer.v_s_open || peer.v_s_preview != s_preview || peer.v_s_monitor != s_monitor ||
+            peer.v_s_edge != kEdgeBottom)
+            continue;
+        LONG top = PeerRect(panel).top - static_cast<LONG>(scale * 8) + static_cast<LONG>(peer.v_s_L.margin);
+        if (top > bounds.top + (bounds.bottom - bounds.top) / 3) bounds.bottom = std::min(bounds.bottom, top);
+        break;
+    }
+    return bounds;
+}
+
+void ApplyPanelDpi() {
+    if (!s_dpiPending || !s_open || s_anim != Anim::None || s_menuOpen || s_trayMode || s_drag != kNone ||
+        s_trayPress.index >= 0 || EditDragging())
+        return;
+    s_dpiPending = false;
+    MONITORINFO mi = {sizeof(mi)};
+    if (!GetMonitorInfoW(s_monitor, &mi)) return;
+    const float dpi = MonitorScale(s_monitor);
+    const float scale = ScaleForDpi(dpi);
+    const RECT bounds = PanelBounds(mi, scale);
+    if (dpi == s_monitorScale && EqualRect(&s_bounds, &bounds)) return;
+    s_monitorScale = dpi;
+    s_bounds = bounds;
+    s_lockedItemsW *= scale / s_scale;
+    s_scale = scale;
+    FitTiles();
+    FitScreen();
+    s_first = std::clamp(s_first, 0, std::max(0, ItemCount() - s_visible));
+    UpdatePlacement();
+    s_glass.SetScale(s_scale);
+    s_glass.Extend(s_preview ? GrowArea() : LiveWindow());
+    ++s_shotSeq;
+    s_layerValid = false;
+    s_pillIndex = -1;
+    s_hover = s_hoverTray = s_hoverRadio = -1;
+    s_hoverControl = kNone;
+    s_hoverExtra = kExtraNone;
+    s_overTray = false;
+    HideThumb();
+    // 底栏的位置有变化，已重新缩放过的侧栏也要检查一次可用高度。
+    if (Vertical()) return;
+    for (int panel : kPanelSlots) {
+        const PanelVars& peer = s_panels[panel];
+        if (panel == s_cur || !peer.v_s_open || peer.v_s_preview != s_preview || peer.v_s_monitor != s_monitor ||
+            peer.v_s_edge == kEdgeBottom)
+            continue;
+        InPanel other(panel);
+        s_dpiPending = true;
+        RequestFrame();
+    }
+}
+
 // 动画的下一帧之前等屏幕刷新。两条一起放动画时，这次刷新以后另一条已经等过了就不再等，免得两条轮流各等一次、都只剩一半帧数
 void FrameWait() {
     if (s_frameSeq == s_vblankSeq) {
@@ -3742,6 +3837,7 @@ void Frame() {
     } else if (!s_open) {
         return;
     }
+    ApplyPanelDpi();
     if (s_scaleLayout && s_open) {
         s_scaleLayout = ModulesScaling() || GapChanging() || BoxesChanging();
         ScaleRelayout();
@@ -3767,6 +3863,48 @@ void Redraw() {
     if (s_anim != Anim::None || PillMoving() || TrayFlipping() || MediaAnimating() || ModulesSliding() || s_scaleLayout)
         RequestFrame();  // 交给动画帧去画
     else Render(0, 255);
+}
+
+void RefreshPanelTheme() {
+    if (!s_open) return;
+    InvalidateSystemAccent();
+    if (s_look.theme == kThemeSystem && !s_look.customTint) {
+        s_look.light = ThemeIsLight(kThemeSystem, true);
+        s_glass.SetLight(s_look.light);
+    }
+    s_baseValid = s_layerValid = false;
+    RequestFrame();
+}
+
+HWND ImeTarget() {
+    if (HWND foreground = GetForegroundWindow()) return foreground;
+    return s_prevForeground;
+}
+
+bool UpdateImeLabel(const ImeInfo& fresh) {
+    if (fresh.label == s_ime.label && fresh.text == s_ime.text && fresh.canToggle == s_ime.canToggle) return false;
+    s_ime = fresh;
+    return true;
+}
+
+bool RefreshIme() { return s_showIme && UpdateImeLabel(Ime_Get(ImeTarget())); }
+
+void QueueImeRefresh() {
+    // 输入法收到切换键后可能稍晚才更新状态。只安排一次短延迟，把同次切换的通知合并。
+    if (s_open) SetTimer(s_hwnd, kTimerIme, 45, nullptr);
+}
+
+void RefreshOpenImeIndicators() {
+    std::optional<ImeInfo> fresh;
+    for (int panel : kPanelSlots) {
+        InPanel in(panel);
+        if (!s_open || !s_showIme) continue;
+        if (!fresh) fresh = Ime_Get(ImeTarget());
+        if (UpdateImeLabel(*fresh)) {
+            s_layerValid = false;
+            RequestFrame();
+        }
+    }
 }
 
 // 托盘图标翻页（堆叠、不止一页时），转一圈回到头；一行大图标放不下时滚动 delta 个，到头就停
@@ -3967,9 +4105,11 @@ void ClickExtra(int extra) {
         return;
     }
     if (extra == kExtraIme) {
-        if (!s_ime.canToggle) return;
-        if (!Ime_Toggle(s_imeTarget)) Log(L"输入法：切换中英文没成功");
-        s_ime = Ime_Get(s_imeTarget);
+        HWND target = ImeTarget();
+        if (!Ime_Get(target).canToggle) return;
+        if (!Ime_Toggle(target)) Log(L"输入法：切换中英文没成功");
+        RefreshIme();
+        QueueImeRefresh();
     } else if (extra >= kMediaPrevious && extra <= kMediaNext) {
         if (!MediaEnabled(extra)) return;
         Media_Command(extra);
@@ -5744,7 +5884,7 @@ void ShowPart(int part, bool on) {
         case kModIme:
             mods.ime = on;
             s_showIme = on;
-            if (on) s_ime = Ime_Get(s_imeTarget);
+            RefreshIme();
             break;
         case kModBattery:
             mods.battery = on;
@@ -6843,9 +6983,10 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_TIMER:
             if (wParam == kTimerClock) {
+                if (s_dpiPending) RequestFrame();  // 拖拽或菜单关闭后再应用缩放
                 if (s_sliderOn[0] && s_drag != kVolumeTrack) RefreshVolume();  // 别处改了音量（键盘上的音量键）也跟着变
                 if (s_showBattery) s_battery = Battery_Get();
-                if (s_showIme) s_ime = Ime_Get(s_imeTarget);  // 在别处（比如按 Shift）切换过
+                RefreshIme();
                 if (s_showMedia) Media_Query();
                 // Wi-Fi 刚打开、还没连上网络：每 2 秒再读一遍，连上了标题就显示网络名
                 const RadioInfo& wifi = s_radio[kRadioWifi];
@@ -6854,6 +6995,9 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     ++s_radioPolls % 2 == 0)
                     Radios_Query(s_hwnd);
                 Redraw();
+            } else if (wParam == kTimerIme) {
+                KillTimer(hwnd, kTimerIme);
+                RefreshOpenImeIndicators();
             } else if (wParam == kTimerRefocus) {
                 KillTimer(hwnd, kTimerRefocus);
                 if (s_open && GetForegroundWindow() != hwnd) {
@@ -7310,8 +7454,51 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         }
 
+        case WM_SETFOCUS:
+        case WM_INPUTLANGCHANGE:
+        case WM_IME_SETCONTEXT:
+            QueueImeRefresh();
+            break;
+
+        case WM_IME_NOTIFY:
+            if (wParam == IMN_SETCONVERSIONMODE || wParam == IMN_SETOPENSTATUS) QueueImeRefresh();
+            break;
+
+        case WM_KEYUP:
+            if (wParam == VK_SHIFT || wParam == VK_LSHIFT || wParam == VK_RSHIFT) QueueImeRefresh();
+            break;
+
+        case WM_SETTINGCHANGE:
+            if (lParam) {
+                const auto* area = reinterpret_cast<const wchar_t*>(lParam);
+                if (wcscmp(area, L"ImmersiveColorSet") == 0) RefreshPanelTheme();
+                else if (wcscmp(area, L"intl") == 0 && s_open && Mods().clock) {
+                    ScaleRelayout();
+                    RequestFrame();
+                }
+            }
+            break;
+
+        case WM_TIMECHANGE:
+            if (s_open && Mods().clock) {
+                ScaleRelayout();
+                RequestFrame();
+            }
+            break;
+
+        case WM_THEMECHANGED:
+        case WM_SYSCOLORCHANGE:
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            RefreshPanelTheme();
+            break;
+
         case WM_DPICHANGED:
-            return 0;  // 尺寸由 Popup_Show 按目标显示器自己算
+            if (s_open) {
+                // 使用面板所在屏幕的边缘布局，避免动画跨屏时套用系统建议的位置。
+                s_dpiPending = true;
+                RequestFrame();
+            }
+            return 0;
 
         case WM_CLOSE:
             Popup_Hide();
@@ -7512,16 +7699,15 @@ void LoadModules(bool preview) {
     s_radioPolls = 0;
 
     // 媒体按钮看后台最近读到的有没有在放（面板宽度弹出时就定了），弹出以后再读一遍；
-    // 输入法看弹出前的前台窗口；没有电池不显示电量
+    // 输入法跟随当前前台的焦点；没有电池不显示电量
     s_media = mods.media ? Media_Get() : MediaInfo();
     s_mediaOpen = false;
     s_mediaFrom = 0;
     StopMediaLeave();
     SyncMediaShown();
     if (mods.media && !preview) Media_Query();
-    s_imeTarget = s_prevForeground;
     s_showIme = mods.ime && !s_compact;
-    if (s_showIme) s_ime = Ime_Get(s_imeTarget);
+    RefreshIme();
     s_battery = Battery_Get();
     s_showBattery = mods.battery && !s_compact && s_battery.present;
     s_hoverExtra = kExtraNone;
@@ -7582,29 +7768,11 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
     // 任务栏露着时弹在它上面，藏起来时贴着屏幕底边
     MONITORINFO mi = {sizeof(mi)};
     GetMonitorInfoW(mon, &mi);
-    s_bounds = Taskbar_IsShownOn(mon) ? mi.rcWork : mi.rcMonitor;
-    s_scale = PopupScale(mon);
-    if (s_placed == kEdgeAll && Vertical()) {
-        LONG middle = s_bounds.left + (s_bounds.right - s_bounds.left) / 2;
-        if (s_edge == kEdgeLeft) s_bounds.right = middle;
-        else s_bounds.left = middle;
-    }
-    // 底栏开着时，两个侧栏都放在底栏上方。
-    if (Vertical()) {
-        for (int panel : kPanelSlots) {
-            if (panel == s_cur) continue;
-            const PanelVars& peer = s_panels[panel];
-            if (!peer.v_s_open || peer.v_s_preview != preview || peer.v_s_monitor != mon ||
-                peer.v_s_edge != kEdgeBottom)
-                continue;
-            LONG top = PeerRect(panel).top - static_cast<LONG>(Px(8)) + static_cast<LONG>(peer.v_s_L.margin);
-            if (top > s_bounds.top + (s_bounds.bottom - s_bounds.top) / 3)
-                s_bounds.bottom = std::min(s_bounds.bottom, top);
-            break;
-        }
-    }
-
     s_monitor = mon;
+    s_monitorScale = MonitorScale(mon);
+    s_dpiPending = false;
+    s_scale = ScaleForDpi(s_monitorScale);
+    s_bounds = PanelBounds(mi, s_scale);
     LoadModules(preview);
 
     s_allItems = WindowsShown() ? BuildTiles(EnumerateWindows(s_prevForeground, IconPx(), s_monitor)) : std::vector<Tile>();
@@ -7683,6 +7851,7 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
     }
     RequestFrame();
     SetTimer(s_hwnd, kTimerClock, 1000, nullptr);
+    if (s_showIme) QueueImeRefresh();
     if (!preview) Attention_Update();  // 这块屏上提醒的光让给迷你任务栏
 }
 
@@ -7944,7 +8113,8 @@ PopupLook LookFromSettings() {
     const Settings& st = g_settings;
     PopupLook look;
     look.style = st.glassStyle;
-    look.light = st.customTint ? ColorLuma(st.tintColor) > 150 : ThemeIsLight(st.theme, true);
+    look.theme = st.theme;
+    look.light = st.customTint ? ColorLuma(st.tintColor) > 150 : ThemeIsLight(look.theme, true);
     look.transparency = st.glassTransparency;
     look.radius = st.popupRadius;
     std::copy_n(st.sideBar, kSideCount - 1, look.sideBar);
@@ -8061,6 +8231,7 @@ void HideOne() {
     s_anim = Anim::Hiding;
     s_animStart = NowMs();
     KillTimer(s_hwnd, kTimerClock);
+    KillTimer(s_hwnd, kTimerIme);
     RequestFrame();
     if (!s_preview) Attention_Update();
 }

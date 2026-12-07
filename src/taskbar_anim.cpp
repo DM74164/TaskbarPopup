@@ -97,6 +97,15 @@ void Destroy(Slide& s) {
     s.overlay = nullptr;
 }
 
+void CancelSlide(Slide* slide, double position) {
+    if (!slide) return;
+    if (slide->overlay) ShowWindow(slide->overlay, SW_HIDE);
+    ReleaseImage(*slide);
+    slide->moving = slide->docking = slide->settling = slide->earlyOff = false;
+    slide->fillWindow = nullptr;
+    slide->pos = position;
+}
+
 Slide* Find(HWND taskbar) {
     for (auto& s : s_slides)
         if (s->taskbar == taskbar) return s.get();
@@ -348,6 +357,12 @@ bool Filled(const Slide& s) {
 void OnHide(const HideCommand& c) {
     if (Stopped()) return;  // 主线程已经在收拾了
     Slide* s = Find(c.taskbar);
+    if (!AnimationsOn()) {
+        CancelSlide(s, 1);
+        ShowWindowAsync(c.taskbar, SW_HIDE);
+        AfterHidden(c);
+        return;
+    }
     if (s && s->moving && s->to == 1) {
         // 已经在往外滑了；资源管理器要是趁这时把任务栏又显示了出来，再藏一次（它在截图后面，看不出来）
         if (IsWindowVisible(c.taskbar)) ShowWindowAsync(c.taskbar, SW_HIDE);
@@ -423,6 +438,12 @@ void OnShow(HWND taskbar, UINT offSeq) {
     if (Stopped()) return;  // 主线程已经把任务栏显示出来、关掉了自动隐藏
     if (offSeq) s_offSeq = offSeq;
     Slide* s = Find(taskbar);
+    if (!AnimationsOn()) {
+        CancelSlide(s, 0);
+        if (!SlidingIn()) ApplyPendingOff();
+        if (IsWindow(taskbar)) ShowWindowAsync(taskbar, SW_SHOWNA);
+        return;
+    }
     RECT r;
     bool sameRect = s && GetWindowRect(taskbar, &r) && EqualRect(&r, &s->rect);
     // 没有截图（上次没做动画），或者藏起来以后任务栏换了位置、大小：直接显示。
@@ -482,12 +503,20 @@ void OnShow(HWND taskbar, UINT offSeq) {
 bool Step() {
     if (Stopped()) return false;
     double now = NowMs();
+    const bool animate = AnimationsOn();
     bool active = false;
     for (auto it = s_slides.begin(); it != s_slides.end();) {
         Slide& s = **it;
         if (!IsWindow(s.taskbar)) {  // 资源管理器重启过，旧任务栏没了
             Destroy(s);
             it = s_slides.erase(it);
+            continue;
+        }
+        if (!animate && (s.moving || s.docking || s.settling)) {
+            const bool show = !s.moving || s.to == 0;
+            CancelSlide(&s, show ? 0 : 1);
+            ShowWindowAsync(s.taskbar, show ? SW_SHOWNA : SW_HIDE);
+            ++it;
             continue;
         }
         if (s.moving && s.fillWindow) {

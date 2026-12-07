@@ -1395,7 +1395,6 @@ void Fullscreen_OnAutoHideOff(UINT seq, bool done) {
     s_ownAutoHide = false;
     s_autoHideConfirmed = false;
     SetRestoreAutoHideFlag(false);
-    DesktopIcons_RevealLater();
     // 等资源管理器广播完工作区的变化，程序和桌面照新的工作区排好以后再收拾
     SetTimer(g_mainWnd, kTimerAfterAutoHide, static_cast<UINT>(300 * TP_ANIM_SCALE), OnAfterAutoHide);
 }
@@ -1426,7 +1425,10 @@ void Fullscreen_OnTaskbarCreated() {
     Log(L"资源管理器启动了");
     s_explorerStartedAt = GetTickCount();
     s_offFailedAt = 0;  // 刚才是因为它没在运行才关不掉的，现在马上再试
-    if (!s_ownAutoHide) UndoSavedAutoHide();                             // 之前关不掉留下的
+    if (!s_ownAutoHide) {
+        UndoSavedAutoHide();
+        DesktopIcons_RecoverLayout();
+    }
     if (s_ownAutoHide && !s_targetMonitor) RequestAutoHideOff(nullptr);  // 功能关着时没有定时器重试
     Evaluate(true);
 }

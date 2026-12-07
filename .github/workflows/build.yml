@@ -5,7 +5,9 @@ name: Build
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+'
   pull_request:
   workflow_dispatch:
 
@@ -14,7 +16,7 @@ permissions:
   actions: read
 
 env:
-  TP_ZIP_SUFFIX: ${{ startsWith(github.ref, 'refs/tags/v') && format('_{0}', github.ref_name) || '' }}
+  TP_ZIP_SUFFIX: ${{ github.ref_type == 'tag' && format('_{0}', github.ref_name) || '' }}
 
 jobs:
   windows-regressions:
@@ -45,8 +47,8 @@ jobs:
           sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
 
       - name: Version from tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        # 标签 v1.2.3 构建出的 exe 版本号就是 1.2.3，其他构建用 src/version.h 里的默认值
+        if: github.ref_type == 'tag'
+        # 标签 v1.2.3 和 1.2.3 都构建为 1.2.3，非标签构建用 src/version.h 里的默认值
         run: echo "TP_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
       - name: Build
@@ -66,7 +68,7 @@ jobs:
       # 只给标签构建签名，仓库里配好 SIGNPATH_API_TOKEN 密钥和 SIGNPATH_ORGANIZATION_ID 变量后才启用
       - name: Check signing setup
         id: signing
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.ref_type == 'tag'
         env:
           TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
           ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
@@ -112,7 +114,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Version from tag
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.ref_type == 'tag'
         shell: bash
         run: echo "TP_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
@@ -150,7 +152,7 @@ jobs:
     name: Release
     needs: [windows-regressions, build-x64, build-arm64]
     # ARM64 编不过（平时只用 MinGW 编 x64）时照常发 x64 版，只是这次没有 arm64 的 zip
-    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-x64.result == 'success' && needs.windows-regressions.result == 'success'
+    if: always() && github.ref_type == 'tag' && needs.build-x64.result == 'success' && needs.windows-regressions.result == 'success'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

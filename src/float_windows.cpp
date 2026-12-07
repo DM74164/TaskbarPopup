@@ -330,7 +330,7 @@ void HideToast() {
 void CALLBACK OnToastTimer(HWND, UINT, UINT_PTR, DWORD) {
     double t = NowMs() - s_toastAt - kToastHoldMs;
     if (t < 0) return;
-    if (t >= kToastFadeMs || !s_toast) {
+    if (t >= kToastFadeMs || !s_toast || !AnimationsOn()) {
         HideToast();
         return;
     }

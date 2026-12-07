@@ -270,6 +270,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_ENDSESSION:
             if (!wParam) return 0;
+            DesktopIcons_PreserveRecoveryOnShutdown();
             if (lParam & ENDSESSION_CLOSEAPP) {
                 DestroyWindow(hwnd);  // 安装程序之类通过重启管理器要求退出：正常退出
                 return 0;
@@ -1400,6 +1401,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     Elevation_Init();
 
     Popup_Init();
+    DesktopIcons_RecoverLayout();
     ApplySettings();
     if (g_settings.debugLog) Fullscreen_LogState();
     if (!Hook_Install())

@@ -92,15 +92,18 @@ void PopupPlaceFor(HMONITOR monitor, int& edge, int& align, int& offset) {
 
 float ColorLuma(COLORREF c) { return 0.299f * GetRValue(c) + 0.587f * GetGValue(c) + 0.114f * GetBValue(c); }
 
+static DWORD s_accentReadAt = 0;
+
+void InvalidateSystemAccent() { s_accentReadAt = 0; }
+
 Gdiplus::Color SystemAccent(bool light) {
     // 系统的强调色：AccentPalette 里从浅到深 8 个颜色，深色时用第 2 个（浅色 2），浅色时用第 5 个（深色 1）。
     // 读注册表不算快，隔一会儿才重新读一次
     static BYTE palette[32] = {};
     static bool valid = false;
-    static DWORD readAt = 0;
     DWORD now = GetTickCount();
-    if (!readAt || now - readAt > 2000) {
-        readAt = now ? now : 1;
+    if (!s_accentReadAt || now - s_accentReadAt > 2000) {
+        s_accentReadAt = now ? now : 1;
         DWORD size = sizeof(palette);
         valid = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent",
                              L"AccentPalette", RRF_RT_REG_BINARY, nullptr, palette, &size) == ERROR_SUCCESS &&

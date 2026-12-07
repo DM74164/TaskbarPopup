@@ -21,6 +21,26 @@ namespace {
 
 constexpr UINT kImeTimeoutMs = 100;  // 问别的程序的输入法窗口最多等这么久（它卡住时别跟着卡）
 
+HWND FocusedInputWindow(HWND window) {
+    if (!window) return nullptr;
+    const DWORD thread = GetWindowThreadProcessId(window, nullptr);
+    GUITHREADINFO info{sizeof(info)};
+    if (thread && GetGUIThreadInfo(thread, &info) && info.hwndActive == window && info.hwndFocus) return info.hwndFocus;
+    return window;
+}
+
+struct LocalImeContext {
+    HWND window;
+    HIMC context;
+
+    explicit LocalImeContext(HWND hwnd)
+        : window(hwnd),
+          context(hwnd && GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId() ? ImmGetContext(hwnd) : nullptr) {}
+    ~LocalImeContext() { if (context) ImmReleaseContext(window, context); }
+    LocalImeContext(const LocalImeContext&) = delete;
+    LocalImeContext& operator=(const LocalImeContext&) = delete;
+};
+
 // 发给 window 那个线程的默认输入法窗口
 bool ImeControl(HWND ime, WPARAM command, LPARAM value, DWORD_PTR& result) {
     result = 0;
@@ -30,6 +50,12 @@ bool ImeControl(HWND ime, WPARAM command, LPARAM value, DWORD_PTR& result) {
 
 // 输入法开着、是中文（日文、韩文）模式
 bool ReadNative(HWND window, bool& native) {
+    LocalImeContext local(window);
+    DWORD conversion = 0;
+    if (local.context && ImmGetConversionStatus(local.context, &conversion, nullptr)) {
+        native = ImmGetOpenStatus(local.context) && (conversion & IME_CMODE_NATIVE);
+        return true;
+    }
     HWND ime = window ? ImmGetDefaultIMEWnd(window) : nullptr;
     DWORD_PTR open = 0, mode = 0;
     if (!ime || !ImeControl(ime, IMC_GETOPENSTATUS, 0, open) || !ImeControl(ime, IMC_GETCONVERSIONMODE, 0, mode))
@@ -56,6 +82,7 @@ BatteryInfo Battery_Get() {
 // 别的键盘布局、读不到中英文（比如那个程序权限比本程序高）时显示语言的缩写，如 ENG
 ImeInfo Ime_Get(HWND window) {
     ImeInfo info;
+    window = FocusedInputWindow(window);
     DWORD thread = window ? GetWindowThreadProcessId(window, nullptr) : 0;
     LANGID lang = LOWORD(reinterpret_cast<UINT_PTR>(GetKeyboardLayout(thread)));
     WORD primary = PRIMARYLANGID(lang);
@@ -88,6 +115,19 @@ ImeInfo Ime_Get(HWND window) {
 }
 
 bool Ime_Toggle(HWND window) {
+    window = FocusedInputWindow(window);
+    LocalImeContext local(window);
+    DWORD conversion = 0, sentence = 0;
+    if (local.context && ImmGetConversionStatus(local.context, &conversion, &sentence)) {
+        const bool open = ImmGetOpenStatus(local.context) != FALSE;
+        const bool native = open && (conversion & IME_CMODE_NATIVE);
+        if (!open && !ImmSetOpenStatus(local.context, TRUE)) return false;
+        conversion = native ? conversion & ~static_cast<DWORD>(IME_CMODE_NATIVE) : conversion | IME_CMODE_NATIVE;
+        ImmSetConversionStatus(local.context, conversion, sentence);
+        if (!ImmGetConversionStatus(local.context, &conversion, nullptr)) return false;
+        const bool changed = (ImmGetOpenStatus(local.context) && (conversion & IME_CMODE_NATIVE)) != native;
+        return changed || (native && ImmSetOpenStatus(local.context, FALSE) && !ImmGetOpenStatus(local.context));
+    }
     HWND ime = window ? ImmGetDefaultIMEWnd(window) : nullptr;
     DWORD_PTR open = 0, mode = 0, done = 0;
     if (!ime || !ImeControl(ime, IMC_GETOPENSTATUS, 0, open) || !ImeControl(ime, IMC_GETCONVERSIONMODE, 0, mode))

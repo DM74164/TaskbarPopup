@@ -60,8 +60,8 @@ double Level(double since) {
     return 1 - (1 - kRestLevel) * (0.5 - 0.5 * std::cos(3.14159265358979 * u));
 }
 
-void Present(Glow& g) {
-    double level = Level(g.since);
+void Present(Glow& g, bool animate) {
+    double level = animate ? Level(g.since) : kRestLevel;
     SIZE size = {g.rect.right - g.rect.left, g.rect.bottom - g.rect.top};
     POINT src = {0, 0}, pos = {g.rect.left, g.rect.top};
     BLENDFUNCTION blend = {AC_SRC_OVER, 0, static_cast<BYTE>(std::lround(255 * level)), AC_SRC_ALPHA};
@@ -79,10 +79,11 @@ void DestroyGlow(Glow& g) {
 }
 
 void CALLBACK OnFrame(HWND, UINT, UINT_PTR, DWORD) {
+    const bool animate = AnimationsOn();
     bool more = false;
     for (Glow& g : s_glows) {
-        Present(g);
-        more = more || NowMs() - g.since < kPulseMs;
+        Present(g, animate);
+        more = more || (animate && NowMs() - g.since < kPulseMs);
     }
     if (!more && s_frameTimer) {
         KillTimer(nullptr, s_frameTimer);
@@ -92,7 +93,7 @@ void CALLBACK OnFrame(HWND, UINT, UINT_PTR, DWORD) {
 
 void Pulse(Glow& g) {
     g.since = NowMs();
-    if (!s_frameTimer) s_frameTimer = SetTimer(nullptr, 0, kFrameMs, OnFrame);
+    if (!s_frameTimer && AnimationsOn()) s_frameTimer = SetTimer(nullptr, 0, kFrameMs, OnFrame);
 }
 
 bool CreateGlow(HMONITOR monitor, Glow& g) {
@@ -170,7 +171,7 @@ bool CreateGlow(HMONITOR monitor, Glow& g) {
     DwmSetWindowAttribute(g.hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable, sizeof(disable));
     g.monitor = monitor;
     Pulse(g);
-    Present(g);
+    Present(g, AnimationsOn());
     ShowWindow(g.hwnd, SW_SHOWNOACTIVATE);
     return true;
 }

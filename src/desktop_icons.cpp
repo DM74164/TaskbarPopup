@@ -17,7 +17,10 @@
 
 #include <atomic>
 #include <cwchar>
+#include <iomanip>
 #include <mutex>
+#include <sstream>
+#include <unordered_map>
 
 namespace app {
 namespace {
@@ -31,16 +34,17 @@ constexpr UINT kCmdFinish = WM_APP + 3;
 constexpr UINT kCmdMark = WM_APP + 4;
 constexpr UINT kCmdUpdate = WM_APP + 5;
 constexpr UINT kCmdRecover = WM_APP + 6;  // 上次藏起的桌面图标没来得及显示回来（被强行结束、崩溃）
-constexpr UINT kCmdReveal = WM_APP + 7;   // 自动隐藏刚关掉：图标排回原位就显示。wParam：会话编号
+constexpr UINT kCmdRecoverLayout = WM_APP + 7;
 constexpr UINT kCmdCover = WM_APP + 8;    // 要回到桌面了：照片重新垫一下（资源管理器可能改过桌面窗口的层次）
 // 上次关掉以后还没摆完又打开了自动隐藏：记下的位置接着用，图标已经显示回来的话重新拍照、藏起
 constexpr UINT kCmdRehide = WM_APP + 9;
-constexpr UINT kCmdDisplay = WM_APP + 10;  // 显示器变了：接上了第二块屏的话藏着的图标马上显示（别的屏上的桌面露着）
+constexpr UINT kCmdDisplay = WM_APP + 10;  // 显示配置变了：旧照片作废，藏着的图标马上显示
 constexpr wchar_t kCoverClass[] = L"TaskbarPopupDesktopCover";
 
 struct IconPos {
     PITEMID_CHILD pidl;
     POINT pt;
+    std::wstring name;  // Shell 的解析名称，用来在新的 Explorer 进程里找回同一个图标
 };
 
 HANDLE s_thread = nullptr;
@@ -63,8 +67,6 @@ std::vector<POINT> s_layout;   // 关掉自动隐藏、桌面排好以后读到�
 std::vector<POINT> s_mark;     // Mark 时读到的位置，和 s_icons 一一对应
 HWND s_hiddenList = nullptr;   // 藏起来的桌面图标窗口，只在图标线程上用
 std::atomic<HWND> s_hiddenNow{nullptr};  // 同上，给主线程看：退出等不及、崩溃时直接显示
-RECT s_hiddenRect = {};        // 藏起时它的位置大小（工作区变了它可能跟着变）
-double s_hiddenAt = 0;
 // 桌面的照片，和盖在桌面上的照片窗口。只在图标线程上用
 HDC s_shotDC = nullptr;
 HBITMAP s_shot = nullptr;
@@ -72,16 +74,101 @@ HGDIOBJ s_shotOld = nullptr;
 const DWORD* s_shotBits = nullptr;  // 照片的像素（s_shotWindow 那么大，从上到下）
 // 照片只盖图标那些地方（s_shotArea 那么大，1 是要盖）：藏起图标后再拍一张只有壁纸的，和照片不一样的就是图标。空着就是整张盖
 std::vector<BYTE> s_mask;
+std::vector<size_t> s_iconSamples;  // 图标与壁纸颜色明显不同的原图像素，用于识别真实图标已画出
 RECT s_shotWindow = {};          // 拍照时桌面窗口在屏幕上的范围（照片的原点）
 RECT s_shotArea = {};            // 要盖住的范围：拍照时的工作区
 HWND s_desktopRoot = nullptr;    // 放图标的顶层窗口（Progman / WorkerW），照片窗口紧贴在它上面
 HWND s_cover = nullptr;
 bool s_coverShown = false;
-double s_coverAt = 0;
 // 记位置时（打开自动隐藏之前）的图标窗口、它的位置大小和工作区：藏图标在开自动隐藏之后做，那时位置大小和工作区可能已经变了
 HWND s_savedList = nullptr;
 RECT s_savedListRect = {};
 RECT s_savedWork = {};
+RECT s_savedScreen = {};
+float s_savedScale = 1;
+std::wstring s_recoveryKey;
+bool s_recoveryWritten = false;
+bool s_wroteRecoveryThisProcess = false;  // 正常的新一轮以当前桌面为准，避免重用本进程上一轮的旧记录
+std::atomic<bool> s_preserveRecovery{false};
+
+constexpr wchar_t kRecoveryFormat[] = L"TaskbarPopup desktop layout 1";
+constexpr DWORD kRecoveryLimit = 2 * 1024 * 1024;
+
+std::wstring RecoveryPath() { return SettingsDir() + L"\\desktop-layout.pending"; }
+
+using IconPositions = std::unordered_map<std::wstring, POINT>;
+
+bool ReadRecovery(const std::wstring& path, std::wstring& layoutKey, IconPositions& positions) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    std::wstring data;
+    if (GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart <= kRecoveryLimit &&
+        size.QuadPart % sizeof(wchar_t) == 0) {
+        const DWORD bytes = static_cast<DWORD>(size.QuadPart);
+        DWORD read = 0;
+        data.resize(bytes / sizeof(wchar_t));
+        if (!ReadFile(file, data.data(), bytes, &read, nullptr) || read != bytes) data.clear();
+    }
+    CloseHandle(file);
+    if (data.empty()) return false;
+    std::wistringstream input(data);
+    std::wstring header, key;
+    if (!std::getline(input, header) || header != kRecoveryFormat || !(input >> std::quoted(key)) || key.empty())
+        return false;
+    IconPositions parsed;
+    while (input >> std::ws && !input.eof()) {
+        std::wstring name;
+        POINT pt{};
+        if (!(input >> std::quoted(name) >> pt.x >> pt.y) || name.empty() || !parsed.emplace(std::move(name), pt).second)
+            return false;
+    }
+    if (parsed.empty()) return false;
+    layoutKey = std::move(key);
+    positions = std::move(parsed);
+    return true;
+}
+
+bool WriteRecovery(const std::wstring& path, const std::wstring& layoutKey, const std::vector<IconPos>& icons) {
+    if (layoutKey.empty()) return false;
+    std::unordered_map<std::wstring, const IconPos*> names;
+    for (const IconPos& icon : icons) {
+        if (icon.name.empty()) continue;
+        auto [entry, inserted] = names.try_emplace(icon.name, &icon);
+        if (!inserted) entry->second = nullptr;
+    }
+    std::wostringstream out;
+    out << kRecoveryFormat << L'\n' << std::quoted(layoutKey) << L'\n';
+    bool haveIcons = false;
+    for (const auto& [name, icon] : names) {
+        if (!icon) continue;
+        out << std::quoted(name) << L' ' << icon->pt.x << L' ' << icon->pt.y << L'\n';
+        haveIcons = true;
+    }
+    const std::wstring data = out.str();
+    if (!haveIcons || data.size() > kRecoveryLimit / sizeof(wchar_t)) return false;
+    const std::wstring temp = path + L".tmp";
+    HANDLE file = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const DWORD bytes = static_cast<DWORD>(data.size() * sizeof(wchar_t));
+    const bool ok = WriteFile(file, data.data(), bytes, &written, nullptr) && written == bytes && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (ok && MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    DeleteFileW(temp.c_str());
+    return false;
+}
+
+// 只移除已核对的位置。未枚举出来的图标可能还在加载，保留到下一轮。
+bool CommitRecovery(const std::wstring& path, const std::wstring& key, const IconPositions& pending) {
+    if (pending.empty()) return DeleteFileW(path.c_str()) != FALSE;
+    std::vector<IconPos> icons;
+    icons.reserve(pending.size());
+    for (const auto& [name, pt] : pending) icons.push_back({nullptr, pt, name});
+    WriteRecovery(path, key, icons);
+    return false;
+}
 
 // 用完自动 Release 的接口指针
 template <class T>
@@ -132,7 +219,19 @@ HWND IconList(IFolderView* view) {
 }
 
 std::vector<POINT> Read();
-bool AtSaved(const std::vector<POINT>& now);
+bool AtSaved(const std::vector<POINT>& now, bool allowMissing = true);
+bool Current(UINT session);
+void ShowIcons(UINT paintSession = 0);
+
+bool SavedLayoutMatches() {
+    if (!s_savedList) return true;
+    HMONITOR monitor = MonitorFromWindow(s_savedList, MONITOR_DEFAULTTONULL);
+    MONITORINFO mi = {sizeof(mi)};
+    RECT now;
+    return GetWindowRect(s_savedList, &now) && EqualRect(&now, &s_savedListRect) && monitor &&
+           GetMonitorInfoW(monitor, &mi) && EqualRect(&mi.rcMonitor, &s_savedScreen) &&
+           EqualRect(&mi.rcWork, &s_savedWork) && MonitorScale(monitor) == s_savedScale;
+}
 
 // 等 ms 毫秒，期间照样处理别的线程发来的消息：资源管理器广播工作区变化时要等每个顶层窗口（包括这个线程的照片窗口
 // 和 COM 的隐藏窗口）处理完，这里干睡会拖慢它
@@ -196,28 +295,12 @@ struct Dib {
 };
 
 // 两个像素看上去一样：每个颜色分量差得不多
-bool Near(DWORD a, DWORD b) {
+bool Near(DWORD a, DWORD b, int tolerance = 6) {
     for (int shift = 0; shift < 24; shift += 8) {
         int d = static_cast<int>((a >> shift) & 0xFF) - static_cast<int>((b >> shift) & 0xFF);
-        if (d > 6 || d < -6) return false;
+        if (d > tolerance || d < -tolerance) return false;
     }
     return true;
-}
-
-// 两张和 s_shotWindow 一样大的图在照片盖住的地方有多少个点不一样（隔一个点比一个）
-long CountDiff(const DWORD* a, const DWORD* b, int w) {
-    long diff = 0;
-    LONG ox = s_shotArea.left - s_shotWindow.left, oy = s_shotArea.top - s_shotWindow.top;
-    LONG aw = s_shotArea.right - s_shotArea.left, ah = s_shotArea.bottom - s_shotArea.top;
-    bool masked = s_mask.size() == static_cast<size_t>(aw) * ah;
-    for (LONG y = 0; y < ah; y += 2) {
-        const DWORD* pa = a + static_cast<size_t>(y + oy) * w + ox;
-        const DWORD* pb = b + static_cast<size_t>(y + oy) * w + ox;
-        const BYTE* pm = masked ? s_mask.data() + static_cast<size_t>(y) * aw : nullptr;
-        for (LONG x = 0; x < aw; x += 2)
-            if ((!pm || pm[x]) && !Near(pa[x], pb[x])) ++diff;
-    }
-    return diff;
 }
 
 std::unique_ptr<Dib> s_maskShot;  // 照片里只留要盖的地方（其余全透明），盖着的就是它
@@ -225,26 +308,9 @@ std::unique_ptr<Dib> s_bare;      // 诊断日志开着时留着：图标藏起�
 
 void ReleaseMask() {
     s_mask.clear();
+    s_iconSamples.clear();
     s_maskShot.reset();
     s_bare.reset();
-}
-
-// 诊断用：照片没盖的地方（只露真桌面），现在拍到的和只有壁纸的那张有百分之几不一样（隔三个点比一个）。
-// 图标窗口显示出来还没画好时，如果在别处露出了东西（旧画面、黑块），这里会变大
-long BareDiffPct(const DWORD* now, int w) {
-    if (!s_bare || s_bare->w != w) return -1;
-    LONG ox = s_shotArea.left - s_shotWindow.left, oy = s_shotArea.top - s_shotWindow.top;
-    LONG aw = s_shotArea.right - s_shotArea.left, ah = s_shotArea.bottom - s_shotArea.top;
-    bool masked = s_mask.size() == static_cast<size_t>(aw) * ah;
-    long n = 0, bad = 0;
-    for (LONG y = 0; y < ah; y += 4)
-        for (LONG x = 0; x < aw; x += 4) {
-            if (masked && s_mask[static_cast<size_t>(y) * aw + x]) continue;
-            size_t i = static_cast<size_t>(y + oy) * w + x + ox;
-            ++n;
-            if (!Near(now[i], s_bare->bits[i])) ++bad;
-        }
-    return n ? (bad * 100 + n - 1) / n : 0;
 }
 
 LRESULT CALLBACK CoverProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -294,7 +360,7 @@ void Capture(HWND list) {
         SelectObject(dc, old);
         DeleteObject(bmp);
         DeleteDC(dc);
-        Log(L"没拍到桌面的照片，回到桌面时图标会晚一下出现");
+        Log(L"没拍到桌面的照片，本次直接显示真实图标");
         return;
     }
     s_shotDC = dc;
@@ -361,10 +427,13 @@ void LogCoverOnScreen() {
 // 把照片盖在桌面上（已经盖着的话重新贴到桌面窗口上面）。照片窗口紧贴在桌面窗口上面，别的窗口都在它上面，鼠标点得穿。
 // 没有照片、没盖成时返回 false
 bool ShowCover() {
-    if (!s_shot || !IsWindow(s_desktopRoot)) return false;
     // 改了分辨率、缩放以后照片对不上了
     RECT root;
-    if (!GetWindowRect(s_desktopRoot, &root) || !EqualRect(&root, &s_shotWindow)) return false;
+    if (!s_shot || !GetWindowRect(s_desktopRoot, &root) || !EqualRect(&root, &s_shotWindow) ||
+        MonitorScale(MonitorFromWindow(s_desktopRoot, MONITOR_DEFAULTTONEAREST)) != s_savedScale) {
+        HideCover();
+        return false;
+    }
     if (!s_cover) {
         WNDCLASSEXW wc = {sizeof(wc)};
         wc.lpfnWndProc = CoverProc;
@@ -377,8 +446,7 @@ bool ShowCover() {
         BOOL disable = TRUE;  // 不要系统给弹出窗口加的淡入淡出
         DwmSetWindowAttribute(s_cover, DWMWA_TRANSITIONS_FORCEDISABLED, &disable, sizeof(disable));
     }
-    // 已经盖着就不再传一遍照片（十几 MB，正回到桌面时传会掉帧）。用整体透明度不透明的 ULW_ALPHA（不看逐像素透明度），
-    // 撤掉时只改透明度就能淡出
+    // 已经盖着就不再传一遍照片（十几 MB，正回到桌面时传会掉帧）。
     if (!s_coverShown) {
         POINT dst = {s_shotArea.left, s_shotArea.top};
         SIZE size = {s_shotArea.right - s_shotArea.left, s_shotArea.bottom - s_shotArea.top};
@@ -411,26 +479,12 @@ bool ShowCover() {
     }
     if (!placed) {
         Log(L"照片放不到桌面上面，不盖照片");
-        ShowWindow(s_cover, SW_HIDE);
+        HideCover();
         return false;
     }
     if (g_settings.debugLog && !s_coverShown) LogCoverPlace();
-    if (!s_coverShown) s_coverAt = NowMs();
     s_coverShown = true;
     return true;
-}
-
-// 淡出照片再藏起来：照片和真桌面稍有不同（颜色、文字阴影）也不会一下跳变
-void FadeOutCover() {
-    if (!s_coverShown) return;
-    constexpr double kFadeMs = 150;
-    for (double start = NowMs(), t = 0; t < kFadeMs; t = NowMs() - start) {
-        BLENDFUNCTION blend = {AC_SRC_OVER, 0, static_cast<BYTE>(255 * (1 - t / kFadeMs)),
-                               static_cast<BYTE>(s_maskShot ? AC_SRC_ALPHA : 0)};
-        if (!UpdateLayeredWindow(s_cover, nullptr, nullptr, nullptr, nullptr, nullptr, 0, &blend, ULW_ALPHA)) break;
-        WaitForVBlank();
-    }
-    HideCover();
 }
 
 std::atomic<bool> s_keepShown{false};  // 一直隐藏任务栏：不藏图标（DesktopIcons_KeepShown）
@@ -445,44 +499,36 @@ void HideIcons() {
     HWND list = s_savedList;
     if (s_quit || s_hiddenList || !IsWindow(list) || !WillHide(list)) return;
     SetDesktopIconsHiddenFlag(true);  // 先记下再藏，藏的这一刻被强行结束也能找回来
-    s_hiddenRect = s_savedListRect;
     s_hiddenNow = list;
     ShowWindow(list, SW_HIDE);
     if (s_quit) ShowWindowAsync(list, SW_SHOWNA);  // 藏的同时主线程不等了：它可能没看到这次
     s_hiddenList = list;
-    s_hiddenAt = NowMs();
     Log(L"藏起桌面图标，任务栏回来、图标排回原位以后再显示");
 }
 
-// 打开自动隐藏之前：有照片的话先把照片盖上、等它上屏再藏图标（这时最大化动画可能还露着一部分桌面，先藏会看到图标闪没）。
-// 图标还藏着（上一轮没显示回来）的话照片重新贴一下
+// 打开自动隐藏前先把照片盖上、等它上屏再藏图标。拍不到合适的照片时直接用真实图标。
 void CoverAndHide() {
     if (s_hiddenList) {
-        ShowCover();
+        if (!ShowCover()) ShowIcons();
         return;
     }
-    if (!IsWindow(s_savedList) || !WillHide(s_savedList)) return;
-    if (ShowCover()) {  // 刚建的分层窗口要一两帧才真正上屏（DWM 先要拿到它的画面），多等两帧，免得先看到图标没了
-        WaitForVBlank();
-        WaitForVBlank();
-        WaitForVBlank();
-    }
+    if (!IsWindow(s_savedList) || !WillHide(s_savedList) || !ShowCover()) return;
+    // 刚建的分层窗口要一两帧才真正上屏，等 DWM 画出来再藏图标。
+    WaitForVBlank();
+    WaitForVBlank();
+    WaitForVBlank();
     HideIcons();
     if (!s_hiddenList) HideCover();
 }
 
 // 上次关掉以后还没摆完又要打开自动隐藏（kCmdRehide），打开之前做：图标还藏着的话照片也接着用；已经显示回来的话，
-// 图标都在记下的位置、图标窗口和工作区也和记位置时一样才重新拍照，不然不拍（回桌面时图标晚一下出现，不会盖一张不对的照片）
+// 图标位置、窗口和工作区与之前一样才重新拍照，否则继续显示真实图标。
 void Reshoot(UINT session) {
     if (s_hiddenList) return;
     ReleaseShot();
     HWND list = s_savedList;
     if (!IsWindow(list) || !WillHide(list)) return;
-    RECT now;
-    MONITORINFO mi = {sizeof(mi)};
-    if (!GetWindowRect(list, &now) || !EqualRect(&now, &s_savedListRect) ||
-        !GetMonitorInfoW(MonitorFromWindow(list, MONITOR_DEFAULTTONEAREST), &mi) || !EqualRect(&mi.rcWork, &s_savedWork) ||
-        !AtSaved(Read())) {
+    if (!SavedLayoutMatches() || !AtSaved(Read())) {
         Log(L"桌面图标还没排回原位，这次不拍照");
         return;
     }
@@ -492,15 +538,6 @@ void Reshoot(UINT session) {
         ReleaseShot();
         Log(L"拍照太慢，照片不用");
     }
-}
-
-// 图标窗口刚显示出来：等资源管理器把它画完（最多 300 毫秒，不会卡住），再等两帧让 DWM 合成上屏
-void WaitPainted(HWND list) {
-    for (double start = NowMs(); IsWindow(list) && GetUpdateRect(list, nullptr, FALSE) && NowMs() - start < 300;) Pause(5);
-    DWORD_PTR result;
-    SendMessageTimeoutW(list, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 200, &result);  // 处理到它说明画图的消息已经处理完了
-    WaitForVBlank();
-    WaitForVBlank();
 }
 
 // 图标刚藏起来、照片整张盖着（被全屏窗口挡着，看不见）：再给桌面拍一张，这张只有壁纸。和照片比，不一样的地方
@@ -591,65 +628,18 @@ void MaskCover() {
     if (!UpdateLayeredWindow(s_cover, nullptr, &dst, &size, masked->dc, &src, 0, &blend, ULW_ALPHA)) return;
     s_mask = std::move(diff);
     s_maskShot = std::move(masked);
+    if (cells) {
+        for (LONG y = 0; y < ah; y += 4) {
+            const size_t row = static_cast<size_t>(y + oy) * w + ox;
+            for (LONG x = 0; x < aw; x += 4) {
+                if (cell[static_cast<size_t>(y) * aw + x] && !Near(s_shotBits[row + x], bare.bits[row + x], 48))
+                    s_iconSamples.push_back(row + x);
+            }
+        }
+    }
     if (g_settings.debugLog) s_bare = std::move(bareShot);
     Log(L"照片改成只盖图标（%.1f%% 的地方%ls），用了 %.0f 毫秒", 100.0 * covered / (static_cast<double>(aw) * ah),
         cells ? L"" : L"，没读到图标格子", NowMs() - start);
-}
-
-// 照片盖住的地方一共比多少个点（和 CountDiff 一样隔一个点比一个）
-long CountSamples() {
-    LONG aw = s_shotArea.right - s_shotArea.left, ah = s_shotArea.bottom - s_shotArea.top;
-    bool masked = s_mask.size() == static_cast<size_t>(aw) * ah;
-    long n = 0;
-    for (LONG y = 0; y < ah; y += 2)
-        for (LONG x = 0; x < aw; x += 2)
-            if (!masked || s_mask[static_cast<size_t>(y) * aw + x]) ++n;
-    return n;
-}
-
-// 图标显示出来以后（照片还盖着）：隔一会儿给桌面再拍一张，和照片一样了才撤照片。图标是一个个画出来的（图标、缩略图、
-// 小箭头可能晚一点），没画完就撤照片看上去就是一闪。资源管理器有时显示出图标窗口好几百毫秒都不画，这时桌面不变但和照片
-// 差得远，不能当成画好了：差得不多（一成以内，比如鼠标停在某个图标上有高亮、图标边上的动态壁纸在动）并且不再变好才算，
-// 一直不画就让它重画一次。最多等 ms 毫秒。trace 记下拍到的和照片差多少（百分比，变了才记），返回还有多少个点不一样，拍不到返回 -1
-long WaitLikeShot(HWND list, DWORD ms, std::wstring& trace) {
-    if (!s_shotBits || !IsWindow(s_desktopRoot)) return -1;
-    RECT rr;
-    if (!GetWindowRect(s_desktopRoot, &rr) || !EqualRect(&rr, &s_shotWindow)) return -1;
-    int w = rr.right - rr.left, h = rr.bottom - rr.top;
-    long tiny = (s_shotArea.right - s_shotArea.left) * (s_shotArea.bottom - s_shotArea.top) / 4 / 2000;
-    long total = std::max(1L, CountSamples());
-    Dib now;
-    long diff = -1, last = -1, shownPct = -1, shownOutside = -2;
-    bool nudged = false;
-    for (double start = NowMs();;) {
-        if (!now.Create(w, h) || !PrintWindow(s_desktopRoot, now.dc, PW_RENDERFULLCONTENT)) return diff;
-        GdiFlush();
-        diff = CountDiff(now.bits, s_shotBits, w);
-        long pct = (diff * 100 + total - 1) / total, outside = BareDiffPct(now.bits, w);
-        if (pct != shownPct || outside != shownOutside) {  // 一样的不重复记
-            wchar_t step[48];
-            if (outside >= 0)
-                swprintf(step, 48, trace.empty() ? L"%ld%%（别处 %ld%%）" : L"→%ld%%（别处 %ld%%）", pct, outside);
-            else
-                swprintf(step, 48, trace.empty() ? L"%ld%%" : L"→%ld%%", pct);
-            trace += step;
-            shownPct = pct;
-            shownOutside = outside;
-        }
-        if (diff <= tiny) return diff;
-        bool stuck = last >= 0 && diff >= last - total / 200;  // 和上一张比没怎么变好
-        if (stuck && diff * 10 <= total) return diff;
-        double elapsed = NowMs() - start;
-        if (elapsed >= ms) return diff;
-        if (stuck && !nudged && elapsed >= 150 && IsWindow(list)) {
-            RedrawWindow(list, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
-            trace += L"（让它重画）";
-            shownPct = -1;
-            nudged = true;
-        }
-        last = diff;
-        Pause(25);
-    }
 }
 
 // 诊断日志开着时：照片撤掉以后，把屏幕上露着的桌面和照片比一比，两张图存到设置文件夹里（desktop-photo.png、
@@ -692,36 +682,64 @@ void DiagnoseShot() {
     b.Save((dir + L"desktop-screen.png").c_str(), &png, nullptr);
 }
 
-// 显示图标；盖着照片的话等资源管理器把图标画出来、和照片对上了，再淡出照片。
-// atSaved=false：图标没回到照片里的位置（只盖图标的照片会和真图标叠成两份），不久等
-void ShowIcons(bool atSaved = true) {
+constexpr size_t kMinIconSamples = 16;
+
+// 消息队列已经响应时 Explorer 仍可能只画出了壁纸。比对图标显著像素，确认下面的真实内容。
+bool WaitForIconPaint(HWND list, UINT session) {
+    constexpr DWORD kPaintWaitMs = 1000;
+    if (!s_shotBits || s_iconSamples.size() < kMinIconSamples) return false;
+    Dib frame;
+    size_t matching = 0;
+    const DWORD start = GetTickCount();
+    while (Current(session) && SavedLayoutMatches() && GetTickCount() - start < kPaintWaitMs) {
+        RECT bounds;
+        if (!IsWindow(list) || !GetWindowRect(s_desktopRoot, &bounds) || !EqualRect(&bounds, &s_shotWindow) ||
+            IsHungAppWindow(s_desktopRoot) || !frame.Create(bounds.right - bounds.left, bounds.bottom - bounds.top) ||
+            !PrintWindow(s_desktopRoot, frame.dc, PW_RENDERFULLCONTENT)) break;
+        GdiFlush();
+        matching = static_cast<size_t>(std::count_if(s_iconSamples.begin(), s_iconSamples.end(), [&](size_t i) {
+            return Near(frame.bits[i], s_shotBits[i], 12);
+        }));
+        if (matching * 5 >= s_iconSamples.size() * 4) {
+            if (!Current(session)) break;
+            WaitForVBlank();
+            WaitForVBlank();
+            Log(L"真实桌面图标已画出：%zu/%zu 个采样匹配，等待 %lu 毫秒", matching, s_iconSamples.size(),
+                GetTickCount() - start);
+            return true;
+        }
+        Pause(50);
+    }
+    Log(L"撤下桌面图标照片：%zu/%zu 个采样匹配，等待 %lu 毫秒", matching, s_iconSamples.size(), GetTickCount() - start);
+    return false;
+}
+
+// 确认照片与布局一致时，等真实图标重画后再撤掉照片。照片过期时直接撤掉。
+void ShowIcons(UINT paintSession) {
     if (!s_hiddenList) return;
     HWND list = s_hiddenList;
-    if (g_settings.debugLog) LogCoverOnScreen();
-    if (IsWindow(list)) ShowWindow(list, SW_SHOWNA);
+    const bool diagnose = g_settings.debugLog && s_coverShown;
+    if (diagnose) LogCoverOnScreen();
+    if (!paintSession) HideCover();
+    bool painted = false;
+    if (IsWindow(list)) {
+        ShowWindow(list, SW_SHOWNA);
+        if (RedrawWindow(list, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN) && paintSession)
+            painted = WaitForIconPaint(list, paintSession);
+    }
+    HideCover();
     s_hiddenList = nullptr;
     s_hiddenNow = nullptr;
     SetDesktopIconsHiddenFlag(false);
-    if (s_coverShown) {
-        double start = NowMs();
-        WaitPainted(list);
-        std::wstring trace;
-        long diff = WaitLikeShot(list, s_maskShot ? (atSaved ? 1500 : 300) : 600, trace);
-        WaitForVBlank();  // 拍到的是画好的，等它上屏
-        WaitForVBlank();
-        double painted = NowMs() - start;
-        FadeOutCover();
-        Log(L"显示桌面图标，等图标画好、和照片对上用了 %.0f 毫秒（和照片差 %ls，还差 %ld 个点），淡出照片（照片盖了 %.0f 毫秒）",
-            painted, trace.c_str(), diff, NowMs() - s_coverAt);
-        DiagnoseShot();
-    } else {
-        Log(L"显示桌面图标");
-    }
+    Log(painted ? L"显示桌面图标，像素匹配后撤下照片"
+                : paintSession ? L"显示桌面图标，重绘等待结束后撤下照片" : L"显示桌面图标");
+    if (diagnose) DiagnoseShot();
     ReleaseShot();  // 下一轮重新拍
 }
 
 // 上次藏起、没来得及显示回来的
 void Recover() {
+    if (s_hiddenList && !IsWindow(s_hiddenList)) ShowIcons();
     if (s_hiddenList || !SavedHidden()) return;
     Ref<IFolderView> view;
     if (!DesktopView(view)) return;  // 资源管理器没在运行：记号留着，它起来以后再试
@@ -733,11 +751,17 @@ void Recover() {
     SetDesktopIconsHiddenFlag(false);
 }
 
+void ClearIconPositions(std::vector<IconPos>& icons) {
+    for (const IconPos& icon : icons) CoTaskMemFree(icon.pidl);
+    icons.clear();
+}
+
 void Clear() {
-    for (IconPos& icon : s_icons) CoTaskMemFree(icon.pidl);
-    s_icons.clear();
+    ClearIconPositions(s_icons);
     s_layout.clear();
     s_mark.clear();
+    s_recoveryKey.clear();
+    s_recoveryWritten = false;
 }
 
 // 用户正在桌面上按着鼠标主键（可能在拖图标）。在别的窗口上按着（拖窗口标题栏之类）不算。
@@ -753,9 +777,128 @@ bool DesktopPressed() {
     return !wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW");
 }
 
+std::wstring RecoveryLayoutKey(IFolderView* view, HWND list) {
+    RECT rect;
+    POINT spacing{};
+    const auto monitors = MonitorsInOrder();
+    if (monitors.empty() || !GetWindowRect(list, &rect) || FAILED(view->GetSpacing(&spacing)) ||
+        spacing.x <= 0 || spacing.y <= 0) return {};
+    std::wostringstream key;
+    auto appendRect = [&](const RECT& r) { key << L' ' << r.left << L' ' << r.top << L' ' << r.right << L' ' << r.bottom; };
+    appendRect(rect);
+    key << L' ' << spacing.x << L' ' << spacing.y << L' ' << monitors.size();
+    for (HMONITOR monitor : monitors) {
+        MONITORINFO mi{sizeof(mi)};
+        std::wstring name = MonitorKey(monitor);
+        if (name.empty() || !GetMonitorInfoW(monitor, &mi)) return {};
+        key << L' ' << std::quoted(name) << L' ' << std::lround(96 * MonitorScale(monitor));
+        appendRect(mi.rcMonitor);
+        appendRect(mi.rcWork);
+    }
+    return key.str();
+}
+
+std::wstring IconParsingName(IShellFolder* folder, PCUITEMID_CHILD child) {
+    Ref<IShellItem> item;
+    if (!folder || FAILED(SHCreateItemWithParent(nullptr, folder, child, IID_PPV_ARGS(&item.p))) || !item) return {};
+    PWSTR name = nullptr;
+    std::wstring result;
+    if (SUCCEEDED(item->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &name)) && name) result = name;
+    CoTaskMemFree(name);
+    return result;
+}
+
+bool ReadDesktopIcons(IFolderView* view, std::vector<IconPos>& icons, bool names) {
+    Ref<IShellFolder> folder;
+    if (names && FAILED(view->GetFolder(IID_PPV_ARGS(&folder.p)))) return false;
+    Ref<IEnumIDList> items;
+    if (FAILED(view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&items.p))) || !items) return false;
+    for (;;) {
+        PITEMID_CHILD child = nullptr;
+        HRESULT result = items->Next(1, &child, nullptr);
+        if (result != S_OK || !child) {
+            CoTaskMemFree(child);
+            if (result == S_FALSE) return true;
+            ClearIconPositions(icons);
+            return false;
+        }
+        POINT pt;
+        if (SUCCEEDED(view->GetItemPosition(child, &pt))) icons.push_back({child, pt, IconParsingName(folder.p, child)});
+        else CoTaskMemFree(child);
+    }
+}
+
+// 恢复时只匹配当前由 Explorer 枚举出来的图标，不把磁盘上的名称交给 Shell 打开。
+bool RecoverLayout(UINT session, bool preparing = false) {
+    const std::wstring path = RecoveryPath();
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+    if (!Current(session) || DesktopPressed()) return false;
+    std::wstring savedKey;
+    IconPositions positions;
+    if (!ReadRecovery(path, savedKey, positions)) return true;
+    Ref<IFolderView> view;
+    if (!DesktopView(view)) return false;
+    HWND list = IconList(view.p);
+    std::wstring currentKey = RecoveryLayoutKey(view.p, list);
+    if (currentKey.empty()) return false;
+    if (currentKey != savedKey) return preparing;  // 启动时工作区可能没就绪，正常隐藏前则以当前布局为准
+    if (view->GetAutoArrange() == S_OK) {
+        DeleteFileW(path.c_str());
+        return true;
+    }
+    std::vector<IconPos> icons;
+    if (!ReadDesktopIcons(view.p, icons, true) || icons.empty()) return false;
+    std::unordered_map<std::wstring, size_t> counts;
+    for (const IconPos& icon : icons) ++counts[icon.name];
+    // 保留活的 PIDL 到最后一次验证，资源管理器后摆的图标可能会挤动前面已经摆好的。
+    std::vector<const IconPos*> verify;
+    int moved = 0;
+    bool complete = true;
+    for (const IconPos& icon : icons) {
+        if (complete && Current(session) && (!preparing || !Discarded(session)) && !DesktopPressed()) {
+            auto saved = positions.find(icon.name);
+            if (saved != positions.end() && counts[icon.name] == 1) {
+                POINT pt = saved->second;
+                verify.push_back(&icon);
+                if (icon.pt.x != pt.x || icon.pt.y != pt.y) {
+                    PCUITEMID_CHILD child = icon.pidl;
+                    if (SUCCEEDED(view->SelectAndPositionItems(1, &child, &pt, SVSI_POSITIONITEM)))
+                        ++moved;
+                    else
+                        complete = false;
+                }
+            }
+        } else {
+            complete = false;
+        }
+    }
+    for (const IconPos* icon : verify) {
+        if (!complete || !Current(session) || DesktopPressed()) {
+            complete = false;
+            break;
+        }
+        POINT actual;
+        auto saved = positions.find(icon->name);
+        complete = SUCCEEDED(view->GetItemPosition(icon->pidl, &actual)) &&
+                   actual.x == saved->second.x && actual.y == saved->second.y;
+        if (complete) positions.erase(saved);
+    }
+    const size_t matched = verify.size();
+    ClearIconPositions(icons);
+    if (!complete || RecoveryLayoutKey(view.p, list) != savedKey || !Current(session) ||
+        (preparing && Discarded(session)) || DesktopPressed())
+        return false;
+    if (!matched) return preparing;
+    Log(L"从上次运行恢复桌面图标，核对 %zu 个，归位 %d 个，待匹配 %zu 个", matched, moved, positions.size());
+    const bool consumed = CommitRecovery(path, savedKey, positions);
+    return consumed || preparing;  // 正常隐藏前可用此时完整枚举的布局更新记录（图标也可能已被删除）
+}
+
 void Save(UINT session) {
+    const bool mayReplaceRecovery = s_wroteRecoveryThisProcess || RecoverLayout(session, true);
     Clear();
     s_savedList = nullptr;
+    s_savedListRect = s_savedWork = s_savedScreen = {};
     double start = NowMs();
     Recover();
     Ref<IFolderView> view;
@@ -763,24 +906,28 @@ void Save(UINT session) {
         Log(L"找不到桌面，不记图标位置");
     } else {
         // 自动排列时图标的位置由顺序决定，工作区变回来以后自己就排回去了，不用摆；位置照样记下，用来判断排好了没有
-        if (view->GetAutoArrange() == S_OK) Log(L"桌面图标是自动排列的，不用摆回去");
-        Ref<IEnumIDList> items;
-        if (SUCCEEDED(view->Items(SVGIO_ALLVIEW, IID_PPV_ARGS(&items.p))) && items) {
-            PITEMID_CHILD child = nullptr;
-            while (items->Next(1, &child, nullptr) == S_OK) {
-                POINT pt;
-                if (SUCCEEDED(view->GetItemPosition(child, &pt))) s_icons.push_back({child, pt});
-                else CoTaskMemFree(child);
-            }
-        }
-        Log(L"记下 %d 个桌面图标的位置，用了 %.0f 毫秒", static_cast<int>(s_icons.size()), NowMs() - start);
-        SetRectEmpty(&s_savedListRect);
-        SetRectEmpty(&s_savedWork);
+        const bool autoArrange = view->GetAutoArrange() == S_OK;
+        if (autoArrange) Log(L"桌面图标是自动排列的，不用摆回去");
         s_savedList = IconList(view.p);
+        if (!autoArrange && mayReplaceRecovery) s_recoveryKey = RecoveryLayoutKey(view.p, s_savedList);
+        if (!ReadDesktopIcons(view.p, s_icons, !s_recoveryKey.empty())) ReadDesktopIcons(view.p, s_icons, false);
+        Log(L"记下 %d 个桌面图标的位置，用了 %.0f 毫秒", static_cast<int>(s_icons.size()), NowMs() - start);
         if (s_savedList) {
             MONITORINFO mi = {sizeof(mi)};
+            HMONITOR monitor = MonitorFromWindow(s_savedList, MONITOR_DEFAULTTONEAREST);
             GetWindowRect(s_savedList, &s_savedListRect);
-            if (GetMonitorInfoW(MonitorFromWindow(s_savedList, MONITOR_DEFAULTTONEAREST), &mi)) s_savedWork = mi.rcWork;
+            if (GetMonitorInfoW(monitor, &mi)) {
+                s_savedWork = mi.rcWork;
+                s_savedScreen = mi.rcMonitor;
+                s_savedScale = MonitorScale(monitor);
+            }
+            if (!s_recoveryKey.empty() && Current(session) && !Discarded(session)) {
+                s_recoveryWritten = WriteRecovery(RecoveryPath(), s_recoveryKey, s_icons);
+                if (s_recoveryWritten) {
+                    s_wroteRecoveryThisProcess = true;
+                    Log(L"已保存桌面图标布局，供意外退出或重启后恢复");
+                }
+            }
             // 照片也要在打开自动隐藏之前拍：一打开资源管理器就开始挪图标，这时再找桌面、拍照都要排队等它，拍到的已经挪了
             if (WillHide(s_savedList)) Capture(s_savedList);
         } else if (GetSystemMetrics(SM_CMONITORS) == 1) {
@@ -813,14 +960,19 @@ bool Same(const std::vector<POINT>& a, const std::vector<POINT>& b) {
            std::equal(a.begin(), a.end(), b.begin(), [](const POINT& p, const POINT& q) { return p.x == q.x && p.y == q.y; });
 }
 
+bool Current(UINT session) {
+    std::lock_guard<std::mutex> guard(s_lock);
+    return session == s_session && !s_quit;
+}
+
 // 只挪位置变了的，返回挪了几个。
 // onlyAt 不为空时只挪还停在 onlyAt 里那个位置上的（资源管理器又排了一遍）：位置又变了的是用户自己拖过的，不动
-int Restore(const std::vector<POINT>* onlyAt) {
-    if (s_icons.empty()) return 0;
+int Restore(UINT session, const std::vector<POINT>* onlyAt) {
+    if (s_icons.empty() || !Current(session) || !SavedLayoutMatches()) return 0;
     int moved = 0;
     Ref<IFolderView> view;
     if (!DesktopView(view) || view->GetAutoArrange() == S_OK) return 0;
-    for (size_t i = 0; i < s_icons.size(); ++i) {
+    for (size_t i = 0; i < s_icons.size() && Current(session); ++i) {
         const IconPos& icon = s_icons[i];
         POINT cur;
         if (FAILED(view->GetItemPosition(icon.pidl, &cur))) continue;  // 图标已经删掉了
@@ -828,18 +980,13 @@ int Restore(const std::vector<POINT>* onlyAt) {
         if (onlyAt && (i >= onlyAt->size() || (*onlyAt)[i].x != cur.x || (*onlyAt)[i].y != cur.y)) continue;
         PCUITEMID_CHILD one[1] = {icon.pidl};
         POINT pt = icon.pt;
-        if (SUCCEEDED(view->SelectAndPositionItems(1, one, &pt, SVSI_POSITIONITEM))) {
+        if (Current(session) && SUCCEEDED(view->SelectAndPositionItems(1, one, &pt, SVSI_POSITIONITEM))) {
             // 诊断日志里记一个例子，看得出挪了多远
             if (!moved) Log(L"桌面图标 (%ld,%ld) 摆回 (%ld,%ld)", cur.x, cur.y, pt.x, pt.y);
             ++moved;
         }
     }
     return moved;
-}
-
-bool Current(UINT session) {
-    std::lock_guard<std::mutex> guard(s_lock);
-    return session == s_session && !s_quit;
 }
 
 // 等 ms 毫秒。中途又打开了自动隐藏（会话变了）或者要退出时返回 false。
@@ -851,6 +998,13 @@ bool Wait(DWORD ms, UINT session, bool* pressed = nullptr) {
         Pause(50);
     }
     return Current(session);
+}
+
+void RecoverStartupLayout(UINT session) {
+    bool pressed = false;
+    // Explorer 的任务栏和桌面列表可能先后就绪。
+    for (int attempt = 0; attempt < 4 && Wait(250, session, &pressed) && !pressed; ++attempt)
+        if (RecoverLayout(session)) return;
 }
 
 // 用户正在桌面上按着鼠标：等松开，最多 10 秒
@@ -867,18 +1021,26 @@ bool WaitReleased(UINT session, bool& pressed) {
 // 期间用户在桌面上按过鼠标（pressed）的话，只摆从按下之前到现在没动过的：动过的可能是用户自己拖的
 bool RestoreWhenSettled(UINT session, bool& pressed) {
     s_layout.clear();
+    if (!Current(session)) return false;
     if (s_icons.empty()) return true;
+    const bool canDrag = !s_hiddenList;
     std::vector<POINT> last = Read();
     std::vector<POINT> beforePress = last;  // 第一次按下之前最后读到的（资源管理器那时已经排过的也在里面）
     int stable = 0;
     for (DWORD start = GetTickCount(); stable < 2 && GetTickCount() - start < 2000;) {
-        if (!Wait(150, session, &pressed)) return false;
+        if (!Wait(150, session, canDrag ? &pressed : nullptr)) return false;
         std::vector<POINT> now = Read();
-        stable = Same(now, last) && !DesktopPressed() ? stable + 1 : 0;
+        const bool readIcons = std::any_of(now.begin(), now.end(), [](POINT pt) { return pt.x != LONG_MIN; });
+        stable = readIcons && Same(now, last) && (!canDrag || !DesktopPressed()) && SavedLayoutMatches() ? stable + 1 : 0;
         if (!pressed) beforePress = now;
         last = std::move(now);
     }
-    if (!WaitReleased(session, pressed)) return false;
+    if (canDrag && !WaitReleased(session, pressed)) return false;
+    if (!Current(session)) return false;
+    if (!SavedLayoutMatches()) {
+        Log(L"桌面工作区或缩放和记录不一致，沿用资源管理器的图标位置");
+        return true;
+    }
     if (pressed) {
         last = Read();  // 松开以后的位置
         // 和按下之前不一样的可能是用户刚拖过的：第二遍别把它当成“还停在资源管理器排的位置上”
@@ -888,46 +1050,34 @@ bool RestoreWhenSettled(UINT session, bool& pressed) {
     }
     s_layout = std::move(last);
     if (pressed) Log(L"用户在桌面上按过鼠标，只摆没被拖过的图标");
-    Log(L"桌面图标摆回原位 %d 个", Restore(pressed ? &beforePress : nullptr));
-    return true;
-}
-
-// 现在的位置都是记下的位置（删掉的图标不算）
-bool AtSaved(const std::vector<POINT>& now) {
-    if (now.size() != s_icons.size()) return false;
-    for (size_t i = 0; i < now.size(); ++i)
-        if (now[i].x != LONG_MIN && (now[i].x != s_icons[i].pt.x || now[i].y != s_icons[i].pt.y)) return false;
-    return true;
-}
-
-// 图标窗口的位置大小和藏起时一样了
-bool ListBack() {
-    RECT r;
-    return !IsWindow(s_hiddenList) || (GetWindowRect(s_hiddenList, &r) && EqualRect(&r, &s_hiddenRect));
-}
-
-// 自动隐藏刚关掉，资源管理器正按原来的工作区把图标挪回去：图标窗口变回原样，而且图标都回到记下的位置、
-// 或者挪完不再动了（用户挪过的图标不会回到记下的位置），就把图标显示出来，最多等 1.5 秒。又打开了自动隐藏的话接着藏着
-void RevealWhenBack(UINT session) {
-    if (!s_hiddenList) return;
-    ShowCover();  // 万一前面没盖上
-    double start = NowMs();
-    std::vector<POINT> first = Read();
-    std::vector<POINT> last = first;
-    bool changed = false;
-    int stable = 0;
-    for (DWORD start = GetTickCount(); GetTickCount() - start < 1500;) {
-        if (ListBack() && (AtSaved(last) || stable >= 2)) break;
-        Pause(15);
-        if (!Current(session)) return;
-        std::vector<POINT> now = Read();
-        if (!Same(now, first)) changed = true;
-        stable = changed && Same(now, last) ? stable + 1 : 0;
-        last = std::move(now);
+    const int moved = Restore(session, pressed ? &beforePress : nullptr);
+    Log(L"桌面图标摆回原位 %d 个", moved);
+    // 资源管理器可能紧接着再排一次。真实图标还藏着时，等它稳定后再补一次。
+    if (moved && !canDrag) {
+        if (!Wait(250, session)) return false;
+        if (int changed = Restore(session, nullptr)) Log(L"又摆回 %d 个桌面图标", changed);
     }
-    if (!Current(session)) return;  // 又打开了自动隐藏：图标接着藏着
-    Log(L"关掉自动隐藏后 %.0f 毫秒图标排回原位", NowMs() - start);
-    ShowIcons(AtSaved(last));
+    return Current(session);
+}
+
+// 读取至少一个有效图标，确认其余能读到的图标也都在记下的位置。
+bool AtSaved(const std::vector<POINT>& now, bool allowMissing) {
+    if (now.size() != s_icons.size()) return false;
+    bool found = false;
+    for (size_t i = 0; i < now.size(); ++i) {
+        if (now[i].x == LONG_MIN) {
+            if (!allowMissing) return false;
+            continue;
+        }
+        if (now[i].x != s_icons[i].pt.x || now[i].y != s_icons[i].pt.y) return false;
+        found = true;
+    }
+    return found;
+}
+
+void SignalSaved(UINT session) {
+    std::lock_guard<std::mutex> guard(s_lock);
+    if (session == s_session) SetEvent(s_savedEvent);
 }
 
 // 这一轮用完了：会话没变（没有又打开自动隐藏）就丢掉记下的位置，下次打开前重新记
@@ -938,6 +1088,35 @@ void Done(UINT session) {
         Clear();
         s_snapshot = false;
     }
+}
+
+void RemoveRestoredRecovery(UINT session, bool pressed) {
+    if (!s_recoveryWritten || s_preserveRecovery || !SavedLayoutMatches()) return;
+    const bool restored = pressed || AtSaved(Read());
+    if (restored && !s_preserveRecovery && Current(session)) DeleteFileW(RecoveryPath().c_str());
+}
+
+void RestoreDesktop(UINT session) {
+    if (Current(session) && s_savedList && !IsWindow(s_savedList)) {
+        Recover();
+        s_wroteRecoveryThisProcess = false;  // 新的桌面列表可能只加载了部分图标
+        RecoverStartupLayout(session);
+        Done(session);
+        return;
+    }
+    const bool wasHidden = s_hiddenList != nullptr;
+    bool pressed = false;
+    if (RestoreWhenSettled(session, pressed) && Current(session)) {
+        const bool aligned = wasHidden && s_coverShown && s_iconSamples.size() >= kMinIconSamples &&
+                             AtSaved(Read(), false) && SavedLayoutMatches();
+        if (!Current(session)) return;
+        ShowIcons(aligned ? session : 0);
+        // 多屏时图标一直显示，保留延迟重排的检查，并避开用户刚拖过的图标。
+        if (!wasHidden && !s_layout.empty() && Wait(1000, session, &pressed) && WaitReleased(session, pressed))
+            if (int moved = Restore(session, pressed ? &s_layout : nullptr)) Log(L"又摆回 %d 个桌面图标", moved);
+        RemoveRestoredRecovery(session, pressed);
+    }
+    Done(session);
 }
 
 DWORD WINAPI ThreadProc(LPVOID ready) {
@@ -957,41 +1136,25 @@ DWORD WINAPI ThreadProc(LPVOID ready) {
                 // 照片现在就垫上：回到桌面时不管多快都不会先露出没有图标的桌面。藏好了再让动画线程去开自动隐藏，
                 // 免得资源管理器在图标还露着时就挪它们。已经要退出（会话变了）就不藏
                 if (Current(static_cast<UINT>(msg.wParam)) && !Discarded(static_cast<UINT>(msg.wParam))) CoverAndHide();
-                SetEvent(s_savedEvent);
+                SignalSaved(static_cast<UINT>(msg.wParam));
                 MaskCover();  // 自动隐藏可以去开了，这时图标已经藏好、照片盖着，再把照片改成只盖图标
                 break;
             }
             case kCmdRehide:
                 Reshoot(static_cast<UINT>(msg.wParam));
                 if (Current(static_cast<UINT>(msg.wParam)) && !Discarded(static_cast<UINT>(msg.wParam))) CoverAndHide();
-                SetEvent(s_savedEvent);
+                SignalSaved(static_cast<UINT>(msg.wParam));
                 MaskCover();
                 break;
             case kCmdDisplay:
-                if (s_hiddenList && (GetSystemMetrics(SM_CMONITORS) > 1 || s_keepShown)) {
-                    Log(s_keepShown ? L"一直隐藏任务栏，藏着的桌面图标现在显示" : L"接上了另一块屏幕，藏着的桌面图标现在显示");
-                    ShowIcons(AtSaved(Read()));  // 位置照常等关掉自动隐藏以后摆（资源管理器可能已经挪过了）
-                }
+                ShowIcons();
                 break;
             case kCmdCover:
                 if (Current(static_cast<UINT>(msg.wParam)) && s_hiddenList) ShowCover();
                 break;
-            case kCmdRestore: {
-                UINT session = static_cast<UINT>(msg.wParam);
-                // 资源管理器有时过一会儿又排一次，1 秒后再查一遍。
-                // 这期间用户在桌面上按过鼠标的话，只摆还停在资源管理器排的位置上的，别的可能是用户拖过的
-                bool pressed = false;
-                if (!RestoreWhenSettled(session, pressed) || !Current(session)) {
-                    Done(session);  // 又打开了自动隐藏：图标接着藏着
-                    break;
-                }
-                ShowIcons();
-                if (Wait(1000, session, &pressed) && WaitReleased(session, pressed))
-                    if (int moved = Restore(pressed ? &s_layout : nullptr)) Log(L"又摆回 %d 个桌面图标", moved);
-                // 用户一直按着没摆完也丢掉，免得下次拿旧位置把用户拖过的图标挪回去。又打开了自动隐藏（会话变了）时留着接着用
-                Done(session);
+            case kCmdRestore:
+                RestoreDesktop(static_cast<UINT>(msg.wParam));
                 break;
-            }
             case kCmdMark:
                 s_mark.clear();
                 if (Current(static_cast<UINT>(msg.wParam)) && !s_icons.empty()) s_mark = Read();
@@ -1010,7 +1173,11 @@ DWORD WINAPI ThreadProc(LPVOID ready) {
                             s_icons[i].pt = b;
                             ++moved;
                         }
-                        if (moved) Log(L"自动隐藏期间用户挪过 %d 个桌面图标，按新位置记", moved);
+                        if (moved) {
+                            Log(L"自动隐藏期间用户挪过 %d 个桌面图标，按新位置记", moved);
+                            if (s_recoveryWritten && Current(static_cast<UINT>(msg.wParam)))
+                                WriteRecovery(RecoveryPath(), s_recoveryKey, s_icons);
+                        }
                     }
                 }
                 s_mark.clear();
@@ -1021,16 +1188,16 @@ DWORD WINAPI ThreadProc(LPVOID ready) {
             case kCmdFinish: {
                 UINT session = static_cast<UINT>(msg.wParam);
                 bool pressed = false;
-                RestoreWhenSettled(session, pressed);
+                if (RestoreWhenSettled(session, pressed)) RemoveRestoredRecovery(session, pressed);
                 ShowIcons();
                 Done(session);
                 break;
             }
-            case kCmdReveal:
-                RevealWhenBack(static_cast<UINT>(msg.wParam));
-                break;
             case kCmdRecover:
                 Recover();
+                break;
+            case kCmdRecoverLayout:
+                if (!s_wroteRecoveryThisProcess) RecoverStartupLayout(static_cast<UINT>(msg.wParam));
                 break;
         }
     }
@@ -1084,9 +1251,14 @@ void DesktopIcons_BeginSession() {
 
 void DesktopIcons_WaitSaved(DWORD ms) {
     if (!s_savedEvent) return;
+    UINT session;
+    {
+        std::lock_guard<std::mutex> guard(s_lock);
+        session = s_session;
+    }
     if (WaitForSingleObject(s_savedEvent, ms) != WAIT_TIMEOUT) return;
     std::lock_guard<std::mutex> guard(s_lock);
-    s_discardFrom = s_session;
+    if (session == s_session) s_discardFrom = session;
 }
 
 bool DesktopIcons_Mark() {
@@ -1121,16 +1293,19 @@ void DesktopIcons_Cover() {
     if (s_thread && s_snapshot) PostThreadMessageW(s_threadId, kCmdCover, s_session, 0);
 }
 
-void DesktopIcons_RevealLater() {
-    std::lock_guard<std::mutex> guard(s_lock);
-    if (s_thread && s_snapshot) PostThreadMessageW(s_threadId, kCmdReveal, s_session, 0);
-}
-
 void DesktopIcons_Recover() {
     if (!SavedHidden()) return;
     std::lock_guard<std::mutex> guard(s_lock);
     if (EnsureThread()) PostThreadMessageW(s_threadId, kCmdRecover, 0, 0);
 }
+
+void DesktopIcons_RecoverLayout() {
+    if (GetRestoreAutoHideFlag() || GetFileAttributesW(RecoveryPath().c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    std::lock_guard<std::mutex> guard(s_lock);
+    if (!s_snapshot && EnsureThread()) PostThreadMessageW(s_threadId, kCmdRecoverLayout, s_session, 0);
+}
+
+void DesktopIcons_PreserveRecoveryOnShutdown() { s_preserveRecovery = true; }
 
 void DesktopIcons_DisplayChanged() {
     std::lock_guard<std::mutex> guard(s_lock);

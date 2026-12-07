@@ -22,6 +22,14 @@ int main(int argc, char** argv) {
         CheckSettingsPages(checks);
     } else if (name == "settings-transfer") {
         CheckSettingsTransfer(checks);
+    } else if (name == "desktop-restore") {
+        CheckDesktopRestore(checks);
+    } else if (name == "host-settings") {
+        CheckPanelHostSettings(checks);
+        CheckTaskbarMotion(checks);
+    } else if (name == "ime") {
+        CheckImeContext(checks);
+        CheckPanelIme(checks);
     } else if (name == "fullscreen") {
         CheckFullscreen(checks);
     } else if (name == "win-key") {

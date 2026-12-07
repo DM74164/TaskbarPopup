@@ -19,10 +19,21 @@ int dragImages = 0, dissolves = 0;
 bool dragImageOpen = false;
 UINT lastTimerMs = 0;
 bool captureIncludesPanel = false, ordinaryIncludesPanel = false;
+bool taskbarLight = false;
+float monitorScale = 1.0f;
+HWND fixtureForeground = nullptr, queriedIme = nullptr, toggledIme = nullptr;
+bool fixtureNative = false;
 bool FixtureDesktopShot(const RECT& rect, std::vector<DWORD>& pixels, bool includeLayered);
 
 HMONITOR WINAPI MonitorOfStart(HWND hwnd, DWORD) { return hwnd == kStart ? startMonitor : nullptr; }
-HWND WINAPI NoForeground() { return nullptr; }
+BOOL WINAPI FixtureMonitorInfo(HMONITOR monitor, LPMONITORINFO info) {
+    if (monitor != kPrimary) return ::GetMonitorInfoW(monitor, info);
+    info->rcMonitor = {0, 0, 1200, 800};
+    info->rcWork = {0, 0, 1200, 750};
+    return TRUE;
+}
+float FixtureMonitorScale(HMONITOR monitor) { return monitor == kPrimary ? monitorScale : app::MonitorScale(monitor); }
+HWND WINAPI ForegroundForPopup() { return fixtureForeground; }
 int WINAPI TwoMonitors(int metric) { return metric == SM_CMONITORS ? 2 : GetSystemMetrics(metric); }
 UINT_PTR WINAPI FakeTimer(HWND, UINT_PTR id, UINT interval, TIMERPROC) {
     lastTimerMs = interval;
@@ -45,6 +56,26 @@ SHORT WINAPI FixtureKeyState(int key) { return key == VK_CONTROL && ctrlPressed 
 HCURSOR WINAPI FixtureCursor(HCURSOR cursor) { return cursor; }
 BOOL WINAPI FixtureShowWindow(HWND, int) { return TRUE; }
 BOOL WINAPI FixturePostMessage(HWND, UINT, WPARAM, LPARAM) { return TRUE; }
+bool FixtureTheme(int theme, bool taskbar) {
+    return theme == app::kThemeLight || (theme == app::kThemeSystem && taskbar && taskbarLight);
+}
+
+int WINAPI FixtureLocaleInfo(LPCWSTR, LCTYPE field, LPWSTR text, int size) {
+    if (field != LOCALE_SSHORTTIME) return 0;
+    lstrcpynW(text, L"h:mm tt", size);
+    return lstrlenW(text) + 1;
+}
+
+int WINAPI FixtureTimeFormat(LPCWSTR, DWORD flags, const SYSTEMTIME*, LPCWSTR pattern, LPWSTR text, int size) {
+    if (pattern && wcscmp(pattern, L"h:mm tt") == 0) lstrcpynW(text, L"1:02 PM", size);
+    else lstrcpynW(text, flags & TIME_NOSECONDS ? L"13:02" : L"13:02:03", size);
+    return lstrlenW(text) + 1;
+}
+
+int WINAPI FixtureDateFormat(LPCWSTR, DWORD flags, const SYSTEMTIME*, LPCWSTR, LPWSTR text, int size, LPCWSTR) {
+    lstrcpynW(text, flags == DATE_MONTHDAY ? L"7 December" : L"07/12/2026", size);
+    return lstrlenW(text) + 1;
+}
 
 }  // namespace
 
@@ -62,6 +93,15 @@ bool BeginDragImage(HWND, POINT, int, std::shared_ptr<Gdiplus::Bitmap>) {
     return true;
 }
 void MoveDragImage(POINT) {}
+ImeInfo ReadPanelIme(HWND target) {
+    queriedIme = target;
+    return {fixtureNative ? L"中" : L"英", L"测试", true};
+}
+bool TogglePanelIme(HWND target) {
+    toggledIme = target;
+    fixtureNative = !fixtureNative;
+    return true;
+}
 void EndDragImage(bool dissolve) {
     if (dragImageOpen && dissolve) ++dissolves;
     dragImageOpen = false;
@@ -69,7 +109,9 @@ void EndDragImage(bool dissolve) {
 }  // namespace app
 
 #define MonitorFromWindow MonitorOfStart
-#define GetForegroundWindow NoForeground
+#define GetMonitorInfoW FixtureMonitorInfo
+#define MonitorScale FixtureMonitorScale
+#define GetForegroundWindow ForegroundForPopup
 #define GetSystemMetrics TwoMonitors
 #define SetTimer FakeTimer
 #define KillTimer CancelTimer
@@ -93,8 +135,20 @@ void EndDragImage(bool dissolve) {
 #define ShowWindow FixtureShowWindow
 #define PostMessageW FixturePostMessage
 #define CaptureScreen FixtureDesktopShot
+#define Ime_Get ReadPanelIme
+#define Ime_Toggle TogglePanelIme
+#define ThemeIsLight FixtureTheme
+#define GetLocaleInfoEx FixtureLocaleInfo
+#define GetTimeFormatEx FixtureTimeFormat
+#define GetDateFormatEx FixtureDateFormat
 #include "../src/popup.cpp"
+#undef GetDateFormatEx
+#undef GetTimeFormatEx
+#undef ThemeIsLight
+#undef GetLocaleInfoEx
 #undef CaptureScreen
+#undef Ime_Toggle
+#undef Ime_Get
 #undef PostMessageW
 #undef ShowWindow
 #undef SetCursor
@@ -118,6 +172,8 @@ void EndDragImage(bool dissolve) {
 #undef SetTimer
 #undef GetSystemMetrics
 #undef GetForegroundWindow
+#undef MonitorScale
+#undef GetMonitorInfoW
 #undef MonitorFromWindow
 
 namespace {
@@ -135,6 +191,95 @@ bool FixtureDesktopShot(const RECT& rect, std::vector<DWORD>& pixels, bool inclu
 }
 
 }  // namespace
+
+void CheckPanelHostSettings(Checks& checks) {
+    using namespace app;
+    InitPanelStates();
+    s_hwnd = reinterpret_cast<HWND>(0x4501);
+    s_open = true;
+    s_look.theme = kThemeSystem;
+    s_baseValid = s_layerValid = true;
+    taskbarLight = true;
+    PanelProc(s_hwnd, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+    checks.Expect(s_look.light && !s_baseValid && !s_layerValid && s_framePosted,
+                  "a live panel repaints after the Windows taskbar theme changes");
+    s_look.theme = kThemeLight;
+    taskbarLight = false;
+    PanelProc(s_hwnd, WM_THEMECHANGED, 0, 0);
+    checks.Expect(s_look.light, "a fixed panel theme survives a system theme change");
+
+    SYSTEMTIME when{};
+    s_look.clockDate = true;
+    s_look.clockSeconds = false;
+    s_edge = kEdgeBottom;
+    checks.Expect(ClockText(when) == L"1:02 PM\n07/12/2026", "the bottom clock uses Windows time and date formats");
+    s_look.clockSeconds = true;
+    s_edge = kEdgeLeft;
+    checks.Expect(ClockText(when) == L"13:02:03\n7 December", "side bars use a localized month and day and can show seconds");
+
+    s_monitor = kPrimary;
+    s_edge = kEdgeBottom;
+    s_placed = kEdgeAll;
+    s_align = kAlignCenter;
+    g_settings.popupScale = 100;
+    s_bounds = {0, 0, 1200, 800};
+    s_lockedItemsW = 80;
+    s_scale = s_monitorScale = 1.0f;
+    FitTiles();
+    UpdatePlacement();
+    const int oldHeight = s_height;
+    const UINT oldShot = s_shotSeq;
+    s_panels[1].v_s_open = true;
+    s_panels[1].v_s_edge = kEdgeLeft;
+    s_panels[1].v_s_monitor = kPrimary;
+    GlassShot background;
+    background.area = {-300, -300, 1500, 1100};
+    background.w = background.area.right - background.area.left;
+    background.h = background.area.bottom - background.area.top;
+    background.raw.assign(static_cast<size_t>(background.w) * background.h, 0xFF202024);
+    s_glass.Adopt(std::move(background), 1.0f);
+
+    s_framePosted = false;
+    s_drag = kVolumeTrack;
+    monitorScale = 1.5f;
+    taskbarVisible = true;
+    PanelProc(s_hwnd, WM_DPICHANGED, MAKEWPARAM(144, 144), 0);
+    ApplyPanelDpi();
+    checks.Expect(s_framePosted && s_dpiPending && s_height == oldHeight, "DPI changes defer while a control is dragged");
+    s_drag = kNone;
+    ApplyPanelDpi();
+    checks.Expect(!s_dpiPending && s_scale == 1.5f && s_height > oldHeight && s_lockedItemsW == 120 &&
+                      s_pos.y + s_height == 750 && s_shotSeq == oldShot + 1,
+                  "the open bar refits its scaled tiles and rejects a capture taken at the old DPI");
+    checks.Expect(s_panels[1].v_s_dpiPending, "resizing the bottom bar also updates the side bar's available height");
+
+    PanelProc(s_hwnd, WM_DPICHANGED, MAKEWPARAM(96, 96), 0);
+    ApplyPanelDpi();
+    checks.Expect(s_shotSeq == oldShot + 1 && s_scale == 1.5f, "transient DPI notifications cannot move the bar off its target monitor");
+}
+
+void CheckPanelIme(Checks& checks) {
+    using namespace app;
+    InitPanelStates();
+    s_hwnd = reinterpret_cast<HWND>(0x4511);
+    s_prevForeground = reinterpret_cast<HWND>(0x4512);
+    s_open = s_showIme = true;
+    RefreshIme();
+    checks.Expect(queriedIme == s_prevForeground, "without an active window the indicator uses the previous foreground");
+
+    fixtureForeground = s_hwnd;
+    fixtureNative = true;
+    s_panels[1].v_s_open = s_panels[1].v_s_showIme = true;
+    PanelProc(s_hwnd, WM_IME_NOTIFY, IMN_SETCONVERSIONMODE, 0);
+    checks.Expect(lastTimerMs == 45, "conversion notifications schedule a quick update");
+    PanelProc(s_hwnd, WM_TIMER, kTimerIme, 0);
+    checks.Expect(queriedIme == s_hwnd && s_ime.label == L"中" && s_panels[1].v_s_ime.label == L"中",
+                  "all open bars follow the IME of the currently focused panel");
+    s_anim = Anim::Showing;
+    ClickExtra(kExtraIme);
+    checks.Expect(toggledIme == s_hwnd && s_ime.label == L"英", "clicking changes the active window's conversion mode");
+    fixtureForeground = nullptr;
+}
 
 void CheckGlassLive(Checks& checks) {
     using namespace app;

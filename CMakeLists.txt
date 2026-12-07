@@ -81,11 +81,11 @@ if(BUILD_TESTING)
     enable_testing()
     set(TP_CHECK_SOURCES ${TP_SOURCES})
     # 这些模块在测试的翻译单元里编译，该处替换涉及桌面或 Explorer 的 Win32 调用。
-    list(REMOVE_ITEM TP_CHECK_SOURCES src/fullscreen.cpp src/hook.cpp src/popup.cpp
+    list(REMOVE_ITEM TP_CHECK_SOURCES src/desktop_icons.cpp src/fullscreen.cpp src/hook.cpp src/indicators.cpp src/popup.cpp src/taskbar_anim.cpp
         src/settings_dialog.cpp src/thumbnail.cpp src/tray.cpp src/tray_drag.cpp)
     add_executable(TaskbarPopupChecks ${TP_CHECK_SOURCES}
-        tests/checks.cpp tests/fullscreen_check.cpp tests/hook_check.cpp tests/popup_check.cpp
-        tests/settings_check.cpp tests/thumbnail_check.cpp tests/tray_check.cpp tests/tray_visual_check.cpp)
+        tests/checks.cpp tests/desktop_check.cpp tests/fullscreen_check.cpp tests/hook_check.cpp tests/ime_check.cpp tests/popup_check.cpp
+        tests/settings_check.cpp tests/taskbar_anim_check.cpp tests/thumbnail_check.cpp tests/tray_check.cpp tests/tray_visual_check.cpp)
     target_compile_definitions(TaskbarPopupChecks PRIVATE ${TP_WIN_DEFINITIONS})
     target_link_libraries(TaskbarPopupChecks PRIVATE ${TP_WIN_LIBRARIES})
     if(MSVC)
@@ -93,7 +93,7 @@ if(BUILD_TESTING)
         set_property(TARGET TaskbarPopupChecks PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     endif()
     foreach(check IN ITEMS tray-icons tray-legacy-settings tray-drag tray-animation tray-cursor glass-live settings-pages settings-transfer
-                           fullscreen win-key mixed-dpi)
+                           desktop-restore host-settings ime fullscreen win-key mixed-dpi)
         add_test(NAME ${check} COMMAND TaskbarPopupChecks ${check})
         set_tests_properties(${check} PROPERTIES TIMEOUT 30)
     endforeach()

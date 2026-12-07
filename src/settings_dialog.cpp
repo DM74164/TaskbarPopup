@@ -1680,7 +1680,8 @@ PopupLook DraftLook() {
     look.style = s_v.seg[kSegStyle];
     look.customTint = s_v.seg[kSegTint] == 1;
     look.tint = s_v.tint;
-    look.light = look.customTint ? ColorLuma(s_v.tint) > 150 : ThemeIsLight(s_v.seg[kSegTheme], true);
+    look.theme = s_v.seg[kSegTheme];
+    look.light = look.customTint ? ColorLuma(s_v.tint) > 150 : ThemeIsLight(look.theme, true);
     look.transparency = s_v.slider[kGlassAlpha];
     look.radius = s_v.slider[kRadius];
     for (int side : {kSideLeft, kSideRight}) {
@@ -2559,12 +2560,15 @@ LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_SETTINGCHANGE:
-            // 系统换了深浅色
-            if (lParam && wcscmp(reinterpret_cast<const wchar_t*>(lParam), L"ImmersiveColorSet") == 0 &&
-                s_v.seg[kSegTheme] == kThemeSystem) {
-                ApplyLook();
-                Render();
-            }
+            if (!lParam || wcscmp(reinterpret_cast<const wchar_t*>(lParam), L"ImmersiveColorSet") != 0) break;
+            [[fallthrough]];
+
+        case WM_THEMECHANGED:
+        case WM_SYSCOLORCHANGE:
+        case WM_DWMCOLORIZATIONCOLORCHANGED:
+            InvalidateSystemAccent();
+            ApplyLook();
+            Render();
             break;
 
         case WM_ACTIVATE:
