@@ -17,6 +17,7 @@ set(TP_SOURCES
     src/settings_dialog.cpp
     src/pinned.cpp
     src/util.cpp
+    src/diagnostics.cpp
     src/elevation.cpp
     src/apps.cpp
     src/app_menu.cpp
@@ -93,7 +94,8 @@ if(BUILD_TESTING)
         set_property(TARGET TaskbarPopupChecks PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     endif()
     foreach(check IN ITEMS tray-icons tray-legacy-settings tray-drag tray-animation tray-cursor glass-live settings-pages settings-transfer
-                           desktop-restore host-settings ime fullscreen win-key mixed-dpi)
+                           desktop-restore host-settings panel-status ime edge-filter popup-dismiss diagnostic-summary
+                           fullscreen win-key mixed-dpi)
         add_test(NAME ${check} COMMAND TaskbarPopupChecks ${check})
         set_tests_properties(${check} PROPERTIES TIMEOUT 30)
     endforeach()

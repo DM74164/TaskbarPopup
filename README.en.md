@@ -68,7 +68,7 @@ While the taskbar is hidden, when a program flashes on the taskbar (a new messag
 
 ### Open by resting the mouse on the edge
 
-Turn it on in Settings. While the taskbar is hidden, rest the mouse on the bottom edge of the screen (or the side the mini taskbar is on; with two bars, the edge you rest on opens its bar) and the mini taskbar appears without taking focus from your window. If you don't click it, it closes when the mouse moves away.
+Turn it on in Settings. While the taskbar is hidden, rest the mouse on an enabled screen edge to open its bar. If the bar has a window list, you can start typing to filter it. A fullscreen app keeps keyboard focus when a bar opens this way. Move the mouse away before clicking or typing to close the bar.
 
 ### Type to filter
 
@@ -148,7 +148,7 @@ Download the ZIP for your architecture from Assets on the [Releases](../../relea
 | Wi-Fi / Bluetooth buttons | Click to turn on or off; right-click to open the system's network list or Bluetooth device list (Bluetooth on Windows 10 opens Settings) |
 | Media | Click the cover for previous, pause / play and next; they hide when the mouse leaves |
 | Input mode | Click to switch between native and English input |
-| Rest the mouse on the edge | Opens (turn it on in Settings) and closes when the mouse moves away; once clicked, it works as usual |
+| Rest the mouse on the edge | Opens the corresponding bar (enable in Settings). Move away before clicking or typing to close it |
 | F2 | Enter edit mode or save and exit |
 | Enter / Esc / Ctrl+Z (while editing) | Save and exit / cancel the drag or edits / undo the last change |
 | Ctrl+scroll (while editing) | Resize the module under the pointer, adjust icon spacing, or scale all bars |
@@ -174,7 +174,7 @@ Right-click the tray icon to open Settings. Use the sidebar or **Ctrl+Tab** to c
 
 "Auto-check for updates" is off by default. When on, it checks GitHub Releases once a day and only notifies you; it never downloads or installs anything by itself.
 
-**Having a problem?** In the tray menu, turn on "Record diagnostic log", reproduce the problem, then click "Open diagnostic log folder" and send the `debug.log`.
+**Having a problem?** Reproduce it, select **Copy diagnostic summary** from the TaskbarPopup tray menu, and paste the summary into your report. The summary includes the app version, displays, recent mini taskbar actions, and performance measurements. For a detailed log, enable **Record diagnostic log**, reproduce the issue, and use **Open diagnostic log folder** to find `debug.log`.
 
 ## Known limitations
 

@@ -24,7 +24,7 @@ constexpr DWORD kExitDeadlineMs = 15000;  // 退出最多花这么久，超过�
 
 enum MenuId {
     ID_SHOW = 100, ID_SETTINGS, ID_CHECKUPDATE, ID_AUTOHIDE, ID_ALWAYSHIDE, ID_LONGPRESS, ID_AUTOSTART, ID_DEBUGLOG, ID_OPENLOG,
-    ID_RUNASADMIN, ID_EXIT
+    ID_RUNASADMIN, ID_COPYDIAGNOSTICS, ID_EXIT
 };
 
 NOTIFYICONDATAW s_nid = {};
@@ -143,6 +143,13 @@ void HandleCommand(UINT id) {
             OpenFileLocation(LogFile());
             break;
         }
+        case ID_COPYDIAGNOSTICS: {
+            const bool copied = CopyDiagnosticSummary(g_mainWnd);
+            const wchar_t* title = Tr(L"诊断摘要");
+            const wchar_t* text = copied ? Tr(L"已复制，可以直接粘贴到反馈中。") : Tr(L"无法访问剪贴板，请重试。");
+            if (!ShowTrayBalloon(title, text)) MessageBoxW(g_mainWnd, text, title, MB_OK | (copied ? MB_ICONINFORMATION : MB_ICONWARNING));
+            break;
+        }
         case ID_EXIT:
             DestroyWindow(g_mainWnd);
             break;
@@ -164,6 +171,7 @@ void ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING | check(IsAutoStartEnabled()), ID_AUTOSTART, Tr(L"开机自动启动"));
     AppendMenuW(menu, MF_STRING | check(g_settings.runAsAdmin), ID_RUNASADMIN, Tr(L"以管理员身份运行（游戏里也能长按 Win）"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_COPYDIAGNOSTICS, Tr(L"复制诊断摘要"));
     AppendMenuW(menu, MF_STRING | check(g_settings.debugLog), ID_DEBUGLOG, Tr(L"记录诊断日志"));
     if (g_settings.debugLog || GetFileAttributesW(LogFile().c_str()) != INVALID_FILE_ATTRIBUTES)
         AppendMenuW(menu, MF_STRING, ID_OPENLOG, Tr(L"打开诊断日志所在文件夹"));
@@ -188,6 +196,7 @@ void Shutdown() {
     Radios_Stop();
     Media_Stop();
     Attention_Shutdown();
+    DesktopIcons_SaveLayoutOnExit();
     Fullscreen_SetEnabled(false);
     Log(L"退出：还原任务栏");
     Taskbar_RestoreAll();
@@ -198,6 +207,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_APP_LONGPRESS:
             Log(L"长按 Win");
+            DiagnosticNote(L"长按 Win");
             Popup_Toggle();
             return 0;
 
@@ -207,6 +217,10 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_APP_HOTKEY:
             Hotkeys_Run(static_cast<int>(wParam), reinterpret_cast<HWND>(lParam));
+            return 0;
+
+        case WM_APP_POPUP_CLICK:
+            Popup_OnMouseDown({static_cast<LONG>(wParam), static_cast<LONG>(lParam)}, static_cast<DWORD>(GetMessageTime()));
             return 0;
 
         case WM_APP_AUTOHIDE_OFF:
@@ -250,6 +264,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 DesktopIcons_LogWindows();
             } else if (wParam == kTimerShowPopup) {
                 KillTimer(hwnd, kTimerShowPopup);
+                DiagnosticNote(L"从程序托盘呼出");
                 Popup_Show();
             }
             return 0;
@@ -270,7 +285,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_ENDSESSION:
             if (!wParam) return 0;
-            DesktopIcons_PreserveRecoveryOnShutdown();
+            DesktopIcons_SaveLayoutOnExit();
             if (lParam & ENDSESSION_CLOSEAPP) {
                 DestroyWindow(hwnd);  // 安装程序之类通过重启管理器要求退出：正常退出
                 return 0;
@@ -1401,7 +1416,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     Elevation_Init();
 
     Popup_Init();
-    DesktopIcons_RecoverLayout();
+    DiagnosticPopupState(false);
+    DesktopIcons_RecoverLayoutAtStartup();
     ApplySettings();
     if (g_settings.debugLog) Fullscreen_LogState();
     if (!Hook_Install())

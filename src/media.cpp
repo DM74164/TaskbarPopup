@@ -138,11 +138,6 @@ Shared* s_shared = nullptr;
 HANDLE s_thread = nullptr;
 std::atomic<bool> s_stopping{false};  // 要退出了：读到一半的不再解封面（GDI+ 可能已经关了）
 
-bool SameInfo(const MediaInfo& a, const MediaInfo& b) {
-    return a.present == b.present && a.playing == b.playing && a.canPrevious == b.canPrevious && a.canNext == b.canNext &&
-           a.canPlayPause == b.canPlayPause && a.title == b.title && a.artist == b.artist && a.cover == b.cover;
-}
-
 // 封面裁成正方形（宽屏的视频截图取中间）、缩成 kCoverPx 见方，自己持有像素（从流解出来的位图要一直拿着流）
 std::shared_ptr<Gdiplus::Bitmap> CoverFrom(Gdiplus::Bitmap& decoded) {
     UINT w = decoded.GetWidth(), h = decoded.GetHeight();
@@ -469,7 +464,7 @@ DWORD WINAPI MediaThread(LPVOID param) {
             MediaInfo info = backend.Ready() ? backend.Read() : MediaInfo();
 
             AcquireSRWLockExclusive(&shared->lock);
-            bool changed = !SameInfo(info, shared->info);
+            bool changed = !(info == shared->info);
             if (shared->commands.empty()) shared->info = info;  // 又按了一下：等那次做完再更新
             HWND notify = shared->notify;
             ReleaseSRWLockExclusive(&shared->lock);

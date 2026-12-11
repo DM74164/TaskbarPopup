@@ -284,6 +284,7 @@ constexpr UINT WM_APP_UPDATE = WM_APP + 5;        // 检查更新的线程通知
 constexpr UINT WM_APP_TRAY_LAUNCH = WM_APP + 7;   // 左键找不到图标时通知主窗口启动程序，lParam 是程序路径
 constexpr UINT WM_APP_WINTAP = WM_APP + 8;        // 钩子线程通知：任务栏藏着时短按了 Win（wParam 是键码），交给 Popup_StartMenu
 constexpr UINT WM_APP_TRAY_PEEK = WM_APP + 10;    // lParam 为任务栏；wParam 1 = 临时显示，2 = 只记下，其他为请求藏回去的点击编号
+constexpr UINT WM_APP_POPUP_CLICK = WM_APP + 11;  // 拦截之外的鼠标按下，两个参数是屏幕坐标
 
 // ---------------- 最大化 / 全屏时隐藏任务栏 ----------------
 void Fullscreen_SetEnabled(bool enabled);
@@ -334,8 +335,9 @@ void DesktopIcons_WaitUpdated(DWORD ms);  // 关自动隐藏之前：等上面�
 void DesktopIcons_AbandonUpdates();       // 马上要关自动隐藏：还没读完的不用了（读到的可能是重新排过的位置）
 void DesktopIcons_Cover();             // 主线程，要回到桌面了（要关自动隐藏）：图标还藏着的话把桌面的照片重新垫好
 void DesktopIcons_Recover();           // 上次藏起的桌面图标没显示回来（被强行结束）：现在显示
-void DesktopIcons_RecoverLayout();     // 任务栏恢复后，从本机记录接回未完成的桌面图标布局
-void DesktopIcons_PreserveRecoveryOnShutdown();  // Windows 关机时保留记录，等下次启动确认
+void DesktopIcons_RecoverLayoutAtStartup();  // 程序启动时从本机记录恢复桌面图标布局
+void DesktopIcons_TaskbarReady();       // 资源管理器就绪，给已经在等待的布局恢复留出时间
+void DesktopIcons_SaveLayoutOnExit();  // 程序退出或 Windows 关机时保存已稳定的桌面图标布局
 void DesktopIcons_DisplayChanged();    // 主线程，显示配置变化时撤掉照片并显示桌面图标
 // 一直隐藏任务栏时自动隐藏一直开着、桌面一直要用，不藏图标（位置照样记、照样摆回去）；藏着的马上显示
 void DesktopIcons_KeepShown(bool keep);
@@ -350,6 +352,7 @@ void Hook_Uninstall();
 void Hook_Configure(bool enabled, int thresholdMs);
 // 任务栏藏着时短按 Win 不直接交给系统，通知主线程（WM_APP_WINTAP）先弹迷你任务栏再打开开始菜单
 void Hook_SetTaskbarHidden(bool hidden);
+void Hook_WatchPopupClicks(bool enabled);
 void SendStartMenu();
 void SendWinTap(DWORD vk);  // 补发一次 Win 单击（钩子不拦）
 void SendText(const std::wstring& text);  // 把字（\r 是回车）照打字那样发给前台窗口
@@ -496,7 +499,9 @@ void Tray_RepairVeil();                 // 点托盘图标时调透明的任务�
 void Popup_Init();
 void Popup_Destroy();
 void Popup_Show();
-void Popup_Hide();
+void Popup_Hide(const wchar_t* reason = L"收起");
+void Popup_OnMouseDown(POINT screen, DWORD messageTime);
+std::wstring Popup_DiagnosticPerformance();
 void Popup_Toggle();
 void Popup_ToggleEdge(PopupEdge edge);  // 只弹出 / 收起左侧、右侧或底部
 void Popup_ToggleSide();                // 原“侧边”快捷键，按当前位置设置选择左侧或右侧
@@ -573,6 +578,12 @@ struct MediaInfo {
     bool canPrevious = false, canNext = false, canPlayPause = false;
     std::wstring title, artist;
     std::shared_ptr<Gdiplus::Bitmap> cover;  // 封面（裁成正方形、缩小过），没有为空
+
+    bool operator==(const MediaInfo& other) const {
+        return present == other.present && playing == other.playing && canPrevious == other.canPrevious &&
+               canNext == other.canNext && canPlayPause == other.canPlayPause && title == other.title &&
+               artist == other.artist && cover == other.cover;
+    }
 };
 void Media_Configure(bool enabled, HWND notify);  // 开着时后台每隔几秒读一遍，弹出时就知道有没有在放
 void Media_Query();                // 马上读一遍
@@ -795,6 +806,7 @@ public:
         int style;
         GlassShot shot;
         bool changed = false;
+        size_t capturedPixels = 0;
     };
 
     GlassCapture() = default;
@@ -842,6 +854,10 @@ double NowMs();        // 高精度时钟，毫秒
 DWORD WindowsBuild();  // 系统的内部版本号（Win10 2004 是 19041，Win11 从 22000 起），取不到时为 0
 // 诊断日志：g_settings.debugLog 打开时追加一行到 SettingsDir() 下的 debug.log，可以在任何线程上调用
 void Log(const wchar_t* format, ...);
+void DiagnosticNote(std::wstring text);  // 主线程记录短事件，只传操作名和运行状态
+void DiagnosticPopupState(bool open);
+std::wstring DiagnosticSummary();
+bool CopyDiagnosticSummary(HWND owner);
 
 // lang.cpp：界面文字。代码里写中文，英文界面时 Tr 查表换成英文
 bool LanguageIsEnglish(int language);  // 这个设置（Language）下用不用英文

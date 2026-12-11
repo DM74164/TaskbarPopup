@@ -99,7 +99,8 @@ struct TrayOwner {
     DWORD pid;
 };
 
-std::map<std::wstring, std::vector<TrayOwner>> RunningTrayWindows() {
+std::map<std::wstring, std::vector<TrayOwner>> RunningTrayWindows(const std::set<std::wstring>& exeNames) {
+    if (exeNames.empty()) return {};
     std::map<DWORD, std::vector<HWND>> windows;
     auto collect = [](HWND hwnd, LPARAM param) -> BOOL {
         DWORD pid = 0;
@@ -117,6 +118,8 @@ std::map<std::wstring, std::vector<TrayOwner>> RunningTrayWindows() {
     if (snap == INVALID_HANDLE_VALUE) return exes;
     PROCESSENTRY32W pe = {sizeof(pe)};
     for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+        // 先用进程快照里的文件名筛选。最终仍按完整路径识别，同名程序不会混用图标。
+        if (!exeNames.count(Lower(pe.szExeFile))) continue;
         HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
         if (!h) continue;
         wchar_t path[MAX_PATH];
@@ -335,26 +338,38 @@ std::vector<TrayApp> LoadFromSettings() {
     HKEY root;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &root) != ERROR_SUCCESS)
         return apps;
-    auto running = RunningTrayWindows();
+    std::vector<std::pair<std::wstring, std::wstring>> records;
+    std::set<std::wstring> exeNames;
+    wchar_t sub[256];
+    for (DWORD i = 0;; ++i) {
+        DWORD len = ARRAYSIZE(sub);
+        if (RegEnumKeyExW(root, i, sub, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        HKEY key;
+        if (RegOpenKeyExW(root, sub, 0, KEY_READ, &key) != ERROR_SUCCESS) continue;
+        std::wstring exe = ResolvePath(RegString(key, L"ExecutablePath"));
+        RegCloseKey(key);
+        if (exe.empty()) continue;
+        exeNames.insert(Lower(FileName(exe)));
+        records.emplace_back(sub, std::move(exe));
+    }
+    auto running = RunningTrayWindows(exeNames);
     using AppKey = std::pair<std::wstring, bool>;
     std::map<AppKey, TrayApp> fallback;
     std::set<AppKey> registered;
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
     bool canQuery = taskbar && !IsHungAppWindow(taskbar);
-    wchar_t sub[256];
-    for (DWORD i = 0;; ++i) {
-        DWORD len = 256;
-        if (RegEnumKeyExW(root, i, sub, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+    for (auto& [subkey, exe] : records) {
+        auto process = running.find(Lower(exe));
+        if (process == running.end()) continue;
         HKEY key;
-        if (RegOpenKeyExW(root, sub, 0, KEY_READ, &key) != ERROR_SUCCESS) continue;
-        TrayApp app;
-        app.trayRecord = sub;
-        app.exe = ResolvePath(RegString(key, L"ExecutablePath"));
-        auto process = running.find(Lower(app.exe));
-        if (process == running.end()) {
+        if (RegOpenKeyExW(root, subkey.c_str(), 0, KEY_READ, &key) != ERROR_SUCCESS) continue;
+        if (_wcsicmp(exe.c_str(), ResolvePath(RegString(key, L"ExecutablePath")).c_str()) != 0) {
             RegCloseKey(key);
             continue;
         }
+        TrayApp app;
+        app.trayRecord = subkey;
+        app.exe = std::move(exe);
         DWORD promoted = 0, size = sizeof(promoted);
         RegGetValueW(key, nullptr, L"IsPromoted", RRF_RT_REG_DWORD, nullptr, &promoted, &size);
         app.promoted = promoted != 0;
@@ -374,7 +389,7 @@ std::vector<TrayApp> LoadFromSettings() {
         auto live = canQuery ? RegisteredIcons(app, process->second, iconUid) : std::vector<TrayApp>{};
         if (!live.empty()) {
             registered.insert(appKey);
-            LoadIconSnapshot(key, sub, app);
+            LoadIconSnapshot(key, subkey, app);
             for (TrayApp& icon : live) {
                 if (std::any_of(apps.begin(), apps.end(), [&](const TrayApp& other) { return SameIconId(icon, other); }))
                     continue;
@@ -384,7 +399,7 @@ std::vector<TrayApp> LoadFromSettings() {
             }
         } else if (!registered.count(appKey) && !fallback.count(appKey)) {
             // 系统暂时不返回位置时，保留应用级的旧式查找，已有实际图标时不加历史项。
-            LoadIconSnapshot(key, sub, app);
+            LoadIconSnapshot(key, subkey, app);
             fallback.emplace(std::move(appKey), std::move(app));
         }
         RegCloseKey(key);

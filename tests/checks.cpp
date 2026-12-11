@@ -27,9 +27,18 @@ int main(int argc, char** argv) {
     } else if (name == "host-settings") {
         CheckPanelHostSettings(checks);
         CheckTaskbarMotion(checks);
+    } else if (name == "panel-status") {
+        CheckPanelStatusPolling(checks);
     } else if (name == "ime") {
         CheckImeContext(checks);
         CheckPanelIme(checks);
+    } else if (name == "edge-filter") {
+        CheckEdgeFilter(checks);
+    } else if (name == "popup-dismiss") {
+        CheckPopupMouseHook(checks);
+        CheckPopupDismiss(checks);
+    } else if (name == "diagnostic-summary") {
+        CheckDiagnosticSummary(checks);
     } else if (name == "fullscreen") {
         CheckFullscreen(checks);
     } else if (name == "win-key") {

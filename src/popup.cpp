@@ -10,8 +10,8 @@
 // 任务栏藏着时短按 Win：迷你任务栏只留一行格子贴着屏幕底边弹上来，弹完再打开开始菜单，开始菜单关了一起收起。
 // 时钟前面还有正在播放的媒体（封面，点了弹出上一首 / 播放暂停 / 下一首）、输入法的中英文（点一下切换）和电量，
 // 都可以在设置里关掉。
-// 设置里打开“鼠标停在屏幕边上时弹出”时，任务栏藏着、鼠标在迷你任务栏那条边上停一下就弹出（不抢前台），
-// 没点过它、鼠标走开就收起。
+// 任务栏藏着时，在设置指定的屏幕边上停一下可弹出迷你任务栏。有窗口列表的栏可以打字筛选，
+// 没有点击或输入的话，鼠标移开就收起。
 // 拖面板的边（不贴着屏幕的那几条）像拖窗口边框一样改变大小，双击边恢复原来的大小。
 // 材质有液态玻璃和 Win11 原版（平的亚克力，细边框，高亮块是平的，字更清楚），圆角大小在设置里调。
 #include "common.h"
@@ -22,7 +22,9 @@
 #include <climits>
 #include <cmath>
 #include <cwchar>
+#include <iomanip>
 #include <optional>
+#include <sstream>
 #include <unordered_map>
 #include <utility>
 
@@ -180,6 +182,7 @@ int SliderOf(int control) { return control == kVolumeIcon || control == kVolumeT
 int s_cur = 0;
 constexpr int kPanelSlots[] = {0, 1, 2};
 HWND s_panelHwnd[kPopupPanelCount] = {};
+HWND s_statusTimerWindow = nullptr;  // 所有打开的栏共用一次系统状态轮询
 
 HWND s_hwnd = nullptr;
 bool s_multiBar = false;   // 这次弹出时设了多条边（开始按钮、窗口格子才能放到另一条上）
@@ -221,6 +224,34 @@ int s_edge = kEdgeBottom;           // 这次弹在哪条边（弹出时按设�
 int s_align = kAlignSystem;         // 这次在底边时怎么对齐（弹出时按设置定下来）
 int s_offset = 500;                 // 自定义位置时面板中心在边上的千分之几处
 double s_shownAt = 0;      // 这次弹出的时间
+ULONGLONG s_shownTick = 0;  // 和鼠标点击消息的时间比较
+
+struct PanelMetrics {
+    double started = -1;
+    double firstFrameMs = -1;
+    double elapsedMs = -1;
+    ULONGLONG pixels = 0;
+    unsigned captures = 0;
+    int edge = kEdgeBottom;
+} s_metrics;
+
+const wchar_t* PanelName(int edge) {
+    static const wchar_t* const names[] = {L"底栏", L"左栏", L"右栏"};
+    return names[ModuleSideOf(edge)];
+}
+
+void NotePanel(const wchar_t* activity) {
+    if (!s_preview) DiagnosticNote(std::wstring(PanelName(s_edge)) + L" " + activity);
+}
+
+void FinishPanelMetrics(const wchar_t* reason) {
+    if (s_preview || s_metrics.started < 0 || s_metrics.elapsedMs >= 0) return;
+    s_metrics.elapsedMs = NowMs() - s_metrics.started;
+    NotePanel(reason);
+    Log(L"%ls采样：首帧 %.1f 毫秒，打开 %.1f 毫秒，后台截图 %u 次、%llu 像素",
+        PanelName(s_metrics.edge), s_metrics.firstFrameMs, s_metrics.elapsedMs, s_metrics.captures, s_metrics.pixels);
+}
+
 // 编辑模式使用一份草稿，三条栏同时打开时共用撤销历史。
 struct EditLayout {
     ModuleSet modules[kSideCount];
@@ -423,6 +454,7 @@ bool s_mediaLeaving = false;  // 按钮弹出着、鼠标离开了封面：等 k
 MediaInfo s_media;
 ImeInfo s_ime;
 BatteryInfo s_battery;
+std::wstring s_clockPainted;  // 上次内容图层实际显示的时钟文字
 std::shared_ptr<Bitmap> s_coverFrom;  // 缩好的封面是从哪张来的
 std::unique_ptr<Bitmap> s_coverScaled;  // 按这次的缩放缩好的封面，画的时候不用再缩
 float s_drawK = 1;  // 正在画的模块放大了几倍（封面按画出来的大小缩，免得再放大一次变糊）
@@ -431,7 +463,7 @@ int s_hoverExtra = kExtraNone;
 // 鼠标停在屏幕边上弹出
 DWORD s_edgeSince = 0;     // 鼠标从什么时候起停在边上，0 = 不在
 bool s_edgeArmed = true;   // 弹过一次以后要先离开那条边才会再弹
-bool s_hoverOpen = false;  // 这次是鼠标停在边上弹出来的、还没点过：不抢前台，鼠标走开就收起
+bool s_hoverOpen = false;  // 鼠标停在边上弹出后还没操作过，鼠标走开就收起
 DWORD s_hoverAwayAt = 0;   // 鼠标走开的时间，0 = 还在上面
 
 // 任务栏藏着时短按 Win：迷你任务栏弹完再打开开始菜单，开始菜单开着时它一直在
@@ -480,6 +512,8 @@ struct ToneRegion {
 std::vector<ToneRegion> s_tones;  // 空的 = 都照主题（Win11 原版、还没算）
 unsigned s_toneVersion = 0;       // 算的时候玻璃的 Version()
 RECT s_toneAt = {};               // 算的时候窗口的位置和大小（挪了面板、背景没重新截时也要重新算）
+float s_toneCell = 0;
+bool s_toneGridLight = false;
 int s_toneLight = -1;             // 正在画的这块：-1 = 照主题，0 = 深色配色，1 = 浅色配色（两条共用，只在画的时候设）
 
 // 正在画的这块用不用浅色玻璃那套配色
@@ -2924,7 +2958,8 @@ void DrawContent(Graphics& g) {
                 if (L.clockW <= 0) break;
                 SYSTEMTIME st;
                 GetLocalTime(&st);
-                std::wstring clock = ClockText(st);
+                s_clockPainted = ClockText(st);
+                const std::wstring& clock = s_clockPainted;
                 RectF clockRect = vertical ? RectF(L.colX - L.pad, L.clockY, L.tile + 2 * L.pad, L.clockH)
                                            : RectF(L.clockX, L.tileY, L.clockW, L.tile);
                 // 系统地区格式可能较长，窄侧栏按实际宽度缩小字符。
@@ -3185,14 +3220,18 @@ int UpdateTones() {
     if (s_glass.Style() == kGlassLiquid) rects = ToneRects();
     unsigned version = s_glass.Version();
     RECT at = {s_pos.x, s_pos.y, s_width, s_height};
-    if (version == s_toneVersion && EqualRect(&at, &s_toneAt) && rects.size() == s_tones.size()) {
-        bool same = true;
-        for (size_t i = 0; i < rects.size() && same; ++i) same = rects[i].Equals(s_tones[i].rect) != FALSE;
-        if (same) return 0;
-    }
+    const float cell = std::max(4.0f, Px(6));
+    const bool theme = s_glass.Light();
+    const bool sameGrid = at.right == s_toneAt.right && at.bottom == s_toneAt.bottom &&
+                          cell == s_toneCell && theme == s_toneGridLight &&
+                          std::equal(rects.begin(), rects.end(), s_tones.begin(), s_tones.end(),
+                                     [](const RectF& rect, const ToneRegion& tone) { return rect.Equals(tone.rect) != FALSE; });
+    if (sameGrid && version == s_toneVersion && EqualRect(&at, &s_toneAt)) return 0;
     s_toneVersion = version;
     s_toneAt = at;
-    bool theme = s_glass.Light(), anyFlip = false;
+    s_toneCell = cell;
+    s_toneGridLight = theme;
+    bool anyFlip = false;
     std::vector<ToneRegion> tones;
     tones.reserve(rects.size());
     for (const RectF& r : rects) {
@@ -3213,11 +3252,12 @@ int UpdateTones() {
     bool relit = before != anyFlip || (anyFlip && tones.size() != s_tones.size());  // 都照主题时位置变了没关系
     for (size_t i = 0; i < tones.size() && !relit && anyFlip; ++i) relit = tones[i].light != s_tones[i].light;
     s_tones.swap(tones);
+    // 背景帧变了只需重新判断各块的亮暗。配色和位置相同，继续用原来的过渡表。
+    if (sameGrid && !relit) return 0;
     int result = relit ? kTonesLayer : 0;
 
     // 玻璃那张表：面板上每一格跟离它最近的那块走（在哪块里面就是那块），再糊一下，两块交界处慢慢过渡
     if (!anyFlip) return s_glass.SetFlip({}, {}, 0, 0, 1) ? result | kTonesGlass : result;
-    float cell = std::max(4.0f, Px(6));
     int gw = std::max(1, static_cast<int>(std::ceil(s_width / cell))), gh = std::max(1, static_cast<int>(std::ceil(s_height / cell)));
     std::vector<float> grid(static_cast<size_t>(gw) * gh), tmp(grid.size());
     for (int gy = 0; gy < gh; ++gy) {
@@ -3309,7 +3349,9 @@ void Render(float slide, BYTE alpha) {
     SIZE size = {s_width, s_height};
     POINT src = {0, 0};
     BLENDFUNCTION blend = {AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
-    UpdateLayeredWindow(s_hwnd, nullptr, &s_pos, &size, s_canvasDC, &src, 0, &blend, ULW_ALPHA);
+    if (UpdateLayeredWindow(s_hwnd, nullptr, &s_pos, &size, s_canvasDC, &src, 0, &blend, ULW_ALPHA) &&
+        alpha && s_open && !s_preview && s_metrics.started >= 0 && s_metrics.firstFrameMs < 0)
+        s_metrics.firstFrameMs = NowMs() - s_metrics.started;
     SyncThumb();
 }
 
@@ -3412,11 +3454,12 @@ LiveCaptureMode ChooseLiveCaptureMode(bool excluded) {
 }
 
 RECT GrowArea();
+RECT PanelRectAt(const Layout& L, POINT origin);
 
-// 截哪一块：编辑模式里按能拖到的最大大小截一整条（和 EditRelayout 里 Extend 的一样），平时就是窗口这么大
+// 平时只截玻璃所在区域。阴影和栏外标题由程序绘制，Glass::Shoot 会给折射和模糊另留取样边距。
+// 编辑时保留可拖动的范围，挪模块时还能取到新位置后面的背景。
 RECT LiveWindow() {
-    if (s_editing) return GrowArea();
-    return {s_pos.x, s_pos.y, s_pos.x + s_width, s_pos.y + s_height};
+    return s_editing ? GrowArea() : PanelRectAt(s_L, s_pos);
 }
 
 bool LivePaused() { return s_anim != Anim::None || s_resize || s_movePanel || s_menuOpen; }
@@ -3477,15 +3520,18 @@ void LiveTick() {
 
 void Render(float slide, BYTE alpha);
 void RequestFrame();
-bool PillMoving();
 
 // 后台截完了：变了（而且这期间没重新弹出、截的范围没变）就换上重画。背景在变就尽快再截；一直没变就关掉排除，隔一会儿再看
 void OnShot() {
     auto job = s_liveCapture.Take();
     if (!job || !s_open || s_preview || s_compact) return;
     RECT now = LiveWindow();
-    if (job->generation == s_shotSeq && job->style == s_glass.Style() && job->scale == s_scale && EqualRect(&job->window, &now) &&
-        !LivePaused()) {
+    if (job->generation == s_shotSeq && job->capturedPixels) {
+        ++s_metrics.captures;
+        s_metrics.pixels += job->capturedPixels;
+    }
+    if (job->generation == s_shotSeq && job->style == s_glass.Style() && job->scale == s_scale &&
+        EqualRect(&job->window, &now) && !LivePaused()) {
         if (job->changed) {
             if (SamplePanelCapture(job->shot.area, job->shot.raw).ContainsPanelContent()) {
                 s_liveMode = LiveCaptureMode::Unchecked;
@@ -3495,8 +3541,7 @@ void OnShot() {
             }
             s_glass.Adopt(std::move(job->shot), job->scale);
             s_baseValid = false;
-            if (PillMoving() || TrayFlipping() || MediaAnimating() || ModulesSliding()) RequestFrame();
-            else Render(0, 255);
+            RequestFrame();  // 与已排队的动画、时钟或鼠标重绘合并
             s_still = 0;
         } else {
             ++s_still;
@@ -3557,8 +3602,10 @@ TrayPress EndTrayPress(bool cancelled) {
 }
 
 void FinishEditing(bool apply);
-void HideOne();
+void HideOne(const wchar_t* reason = L"收起");
 void HidePeers();
+void StopStatusTimerIfIdle();
+void UpdatePopupClickWatch();
 
 void HideNow() {
     bool wasPreview = s_preview;
@@ -3572,14 +3619,17 @@ void HideNow() {
     EndHoverOpen();
     if (s_open && !s_preview)
         Log(L"迷你任务栏%ls收起（开了 %.0f 毫秒）", s_cur ? L"另一条" : L"", NowMs() - s_shownAt);
+    FinishPanelMetrics(L"收起");
     s_open = false;
     s_preview = false;
+    UpdatePopupClickWatch();
     KillTimer(s_hwnd, kTimerPreview);
+    KillTimer(s_hwnd, kTimerRefocus);
     if (AnyModuleSet(&ModuleSet::tray)) Tray_Refresh();  // 下次弹出时用新的
     s_anim = Anim::None;
     s_drag = kNone;
     if (GetCapture() == s_hwnd) ReleaseCapture();
-    KillTimer(s_hwnd, kTimerClock);
+    StopStatusTimerIfIdle();
     KillTimer(s_hwnd, kTimerIme);
     StopMediaLeave();
     StopLive();
@@ -3606,7 +3656,7 @@ bool s_scaleLayout = false;
     X(s_trayRowMax) X(s_scale) X(s_monitorScale) X(s_dpiPending) X(s_L) X(s_width) X(s_height) X(s_pos)\
     X(s_first) X(s_visible) X(s_hover) X(s_sel) X(s_open) X(s_preview)\
     X(s_previewPercent) X(s_previewAlign) X(s_previewEdge) X(s_previewLook) X(s_look) X(s_edge)\
-    X(s_align) X(s_offset) X(s_shownAt) X(s_editing) X(s_resize) X(s_resizeFrom)\
+    X(s_align) X(s_offset) X(s_shownAt) X(s_shownTick) X(s_metrics) X(s_editing) X(s_resize) X(s_resizeFrom)\
     X(s_resizeLenFrom) X(s_resizeDist) X(s_resizeLen) X(s_resizeAt) X(s_resizePinned) X(s_resizeFixed) X(s_resizeFixedLow) X(s_resizeExtra) X(s_edgeClickAt)\
     X(s_edgeClickPt) X(s_editHover) X(s_hoverModule) X(s_scaleModule) X(s_hoverGap) X(s_gapDrag)\
     X(s_gapFromValue) X(s_gapAt) X(s_wheelGap) X(s_scaleFromPercent) X(s_scaleFromK) X(s_scaleAnchor)\
@@ -3624,7 +3674,7 @@ bool s_scaleLayout = false;
     X(s_trayIdleAt) X(s_trayHot) X(s_trayRefocused) X(s_radioCount) X(s_radioIds) X(s_radioRects)\
     X(s_radio) X(s_hoverRadio) X(s_radioFailed) X(s_radioPolls) X(s_showMedia) X(s_showIme)\
     X(s_showBattery) X(s_mediaOpen) X(s_mediaFrom) X(s_mediaStart) X(s_mediaLeaving) X(s_media)\
-    X(s_ime) X(s_battery) X(s_coverFrom) X(s_coverScaled) X(s_drawK)\
+    X(s_ime) X(s_battery) X(s_clockPainted) X(s_coverFrom) X(s_coverScaled) X(s_drawK)\
     X(s_hoverExtra) X(s_edgeSince) X(s_edgeArmed) X(s_hoverOpen) X(s_hoverAwayAt) X(s_compact)\
     X(s_startPending) X(s_followStart) X(s_startMode) X(s_startSeen) X(s_startTyped) X(s_startAt) X(s_startClosedAt)\
     X(s_glass) X(s_base) X(s_baseValid) X(s_canvasDC) X(s_canvas) X(s_canvasOld)\
@@ -3632,7 +3682,7 @@ bool s_scaleLayout = false;
     X(s_pillTo) X(s_pillStart) X(s_boxFrom) X(s_boxStart) X(s_freePresent) X(s_mediaCutAt) X(s_mediaCut) X(s_layer)\
     X(s_layerValid) X(s_liveMode) X(s_liveUsedAffinity) X(s_captureRetryLogged) X(s_excluded) X(s_excludedAt) X(s_still)\
     X(s_shotSeq) X(s_liveCapture)\
-    X(s_scaleLayout) X(s_tones) X(s_toneVersion) X(s_toneAt)
+    X(s_scaleLayout) X(s_tones) X(s_toneVersion) X(s_toneAt) X(s_toneCell) X(s_toneGridLight)
 
 struct PanelVars {
 #define TP_PANEL_DECL(n) std::remove_cv_t<decltype(n)> v_##n;
@@ -3688,9 +3738,15 @@ int PanelOf(HWND hwnd) {
     return -1;
 }
 
-bool IsOtherPanel(HWND hwnd) {
-    int panel = PanelOf(hwnd);
-    return panel >= 0 && panel != s_cur;
+void StopStatusTimer() {
+    if (HWND hwnd = std::exchange(s_statusTimerWindow, nullptr)) KillTimer(hwnd, kTimerClock);
+}
+
+void StopStatusTimerIfIdle() {
+    if (s_open) return;
+    for (int panel : kPanelSlots)
+        if (panel != s_cur && s_panels[panel].v_s_open) return;
+    StopStatusTimer();
 }
 
 bool PeerOpen(int panel) {
@@ -3701,6 +3757,12 @@ int OpenPeer() {
     for (int panel : kPanelSlots)
         if (PeerOpen(panel)) return panel;
     return -1;
+}
+
+void UpdatePopupClickWatch() {
+    const bool open = (s_open && !s_preview) || OpenPeer() >= 0;
+    Hook_WatchPopupClicks(open);
+    DiagnosticPopupState(open);
 }
 
 // 另一条开着时它的面板在屏幕上的位置，没开着为空
@@ -3795,7 +3857,7 @@ void ScaleRelayout() {
 
 // 诊断：弹出动画放完时窗口在不在屏幕上、中间那一点是不是被别的窗口盖着
 void LogShown() {
-    if (!s_hwnd) return;
+    if (!g_settings.debugLog || !s_hwnd) return;
     RECT wr = {};
     GetWindowRect(s_hwnd, &wr);
     RECT panel = PanelRectAt(s_L, s_pos);
@@ -3895,16 +3957,78 @@ void QueueImeRefresh() {
 }
 
 void RefreshOpenImeIndicators() {
+    const HWND foreground = GetForegroundWindow();
+    HWND queried = nullptr;
     std::optional<ImeInfo> fresh;
     for (int panel : kPanelSlots) {
         InPanel in(panel);
         if (!s_open || !s_showIme) continue;
-        if (!fresh) fresh = Ime_Get(ImeTarget());
+        const HWND target = foreground ? foreground : s_prevForeground;
+        if (!fresh || queried != target) {
+            fresh = Ime_Get(target);
+            queried = target;
+        }
         if (UpdateImeLabel(*fresh)) {
             s_layerValid = false;
             RequestFrame();
         }
     }
+}
+
+bool UpdateBattery(const BatteryInfo& battery) {
+    const BatteryInfo previous = std::exchange(s_battery, battery);
+    const bool showingEstimate = s_hoverExtra == kExtraBattery && !battery.charging && !battery.plugged;
+    return previous.percent != battery.percent || previous.charging != battery.charging || previous.plugged != battery.plugged ||
+           (showingEstimate && (previous.secondsLeft / 60 != battery.secondsLeft / 60 ||
+                                (previous.secondsLeft > 0) != (battery.secondsLeft > 0)));
+}
+
+void PollPanelStatus() {
+    RefreshOpenImeIndicators();
+    struct VolumeState { bool available = false, muted = false; float level = 0; };
+    std::optional<VolumeState> volume;
+    std::optional<BatteryInfo> battery;
+    std::optional<SYSTEMTIME> time;
+    bool queryMedia = false;
+    HWND queryRadio = nullptr;
+    for (int panel : kPanelSlots) {
+        InPanel in(panel);
+        if (!s_open) continue;
+        bool changed = false;
+        if (s_sliderOn[0] && s_drag != kVolumeTrack) {
+            if (!volume) {
+                volume.emplace();
+                volume->available = Volume_Get(volume->level, volume->muted);
+            }
+            changed |= s_hasVolume != volume->available;
+            s_hasVolume = volume->available;
+            if (s_hasVolume) {
+                changed |= s_volume != volume->level || s_muted != volume->muted;
+                s_volume = volume->level;
+                s_muted = volume->muted;
+            }
+        }
+        if (s_showBattery) {
+            if (!battery) battery = Battery_Get();
+            changed |= UpdateBattery(*battery);
+        }
+        if (s_L.clockW > 0) {
+            if (!time) GetLocalTime(&time.emplace());
+            changed |= ClockText(*time) != s_clockPainted;
+        }
+        queryMedia |= s_showMedia;
+        // Wi-Fi 刚打开还没连上时，每两秒查询一次。收到的结果会同步到其它栏。
+        const RadioInfo& wifi = s_radio[kRadioWifi];
+        if (std::find(s_radioIds, s_radioIds + s_radioCount, kRadioWifi) != s_radioIds + s_radioCount &&
+            wifi.status == kRadioOn && !wifi.switching && wifi.network.empty() && s_radioPolls < 30 &&
+            ++s_radioPolls % 2 == 0 && !queryRadio)
+            queryRadio = s_hwnd;
+        if (changed) s_layerValid = false;
+        if (!s_layerValid || s_dpiPending) RequestFrame();
+        else if (!s_thumbWant.empty() || Thumb_IsShown(s_hwnd)) SyncThumb();
+    }
+    if (queryRadio) Radios_Query(queryRadio);
+    if (queryMedia) Media_Query();
 }
 
 // 托盘图标翻页（堆叠、不止一页时），转一圈回到头；一行大图标放不下时滚动 delta 个，到头就停
@@ -4572,6 +4696,7 @@ void ActivateTray(int i, bool right) {
         if (ClientToScreen(s_hwnd, &at)) anchor = {at, s_edge, s_monitor};
         HideThumb();
         s_trayMode = true;
+        NotePanel(L"打开托盘菜单");
         s_trayModeAt = GetTickCount();
         s_trayIdleAt = 0;
         s_trayRefocused = false;
@@ -4715,13 +4840,14 @@ void WatchTrayMenu() {
         Redraw();
     }
     if (fg == s_hwnd) {
+        NotePanel(L"托盘菜单关闭，焦点回到栏");
         EndTrayMode();
         return;
     }
     if (fg && IsWindowVisible(fg) && !IsShellUi(fg)) {
         Log(L"托盘：菜单关了，前台换成 %ls，收起迷你任务栏", GetClassNameStr(fg).c_str());
         EndTrayMode();
-        Popup_Hide();
+        Popup_Hide(L"托盘菜单关闭，焦点在外部，收起");
         return;
     }
     if (s_trayRefocused) return;
@@ -4731,6 +4857,7 @@ void WatchTrayMenu() {
     Log(L"托盘：菜单关了（前台是 %ls），迷你任务栏%ls", fg ? GetClassNameStr(fg).c_str() : L"空的",
         back ? L"拿回前台接着用" : L"没拿回前台，等用户点它或者点别处");
     if (back) {
+        NotePanel(L"托盘菜单关闭，恢复栏焦点");
         EndTrayMode();
         SetFocus(s_hwnd);
     }
@@ -4776,7 +4903,7 @@ void NoteStartSeen(HWND start) {
 void StartClosed(HWND fg) {
     Log(L"开始菜单关了（前台换成 %ls），收起迷你任务栏", fg == s_hwnd ? L"迷你任务栏" : GetClassNameStr(fg).c_str());
     EndStartMode();
-    Popup_Hide();
+    Popup_Hide(L"开始菜单关闭，收起");
     if (fg == s_hwnd && s_prevForeground && IsWindow(s_prevForeground)) ForceForeground(s_prevForeground);
 }
 
@@ -6843,6 +6970,8 @@ void DrawEditFrame(Graphics& g) {
 }
 
 LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (s_hoverOpen && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_KEYDOWN))
+        EndHoverOpen();
     switch (msg) {
         case WM_NCHITTEST:
             if (s_preview) return HTTRANSPARENT;  // 预览时鼠标穿过去，还是在设置窗口上拖滑块
@@ -6876,38 +7005,47 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             break;
 
-        case WM_MOUSEACTIVATE:
+        case WM_MOUSEACTIVATE: {
             if (s_preview) return MA_NOACTIVATEANDEAT;  // 预览时点到它也不抢前台
+            const HWND foreground = GetForegroundWindow();
+            if (s_open && s_monitor && IsFullscreenApp(foreground) &&
+                MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) != s_monitor) {
+                NotePanel(L"副屏点击，保留全屏应用焦点");
+                return MA_NOACTIVATE;  // 消息仍交给控件，需要切换程序的操作自行处理
+            }
             break;
+        }
 
-        case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE && s_trayPress.index >= 0) {
+        case WM_ACTIVATE: {
+            const WORD activation = LOWORD(wParam);
+            if (activation == WA_INACTIVE && s_trayPress.index >= 0) {
                 EndTrayPress(true);
                 Redraw();
             }
-            // 两条一起开着时在两条之间换来换去：都不收起，换过来的这一条接着用键盘
-            if (IsOtherPanel(reinterpret_cast<HWND>(lParam))) {
-                if (LOWORD(wParam) == WA_INACTIVE) {
-                    s_keyNav = false;
-                    HideThumb();
-                    return 0;
-                }
-                if (s_open && !s_preview) {
-                    EndHoverOpen();
-                    SetFocus(hwnd);
-                    return 0;
-                }
+            const int other = PanelOf(reinterpret_cast<HWND>(lParam));
+            const bool peer = other >= 0 && PeerOpen(other);
+            if (s_open && !s_preview) {
+                if (activation != WA_INACTIVE) NotePanel(peer ? L"从同组栏获得焦点" : L"获得焦点");
+                else if (peer) NotePanel(L"焦点转到同组栏");
+                else if (s_trayMode) NotePanel(L"焦点交给托盘菜单");
+                else if (s_startMode) NotePanel(L"焦点交给开始菜单");
+                else NotePanel(L"焦点离开到外部");
             }
-            if (s_open && s_hoverOpen && LOWORD(wParam) != WA_INACTIVE) {
-                // 鼠标停在边上弹出的，点了它：接着当平常的迷你任务栏用，点别处才收起
-                EndHoverOpen();
+            if (peer && activation == WA_INACTIVE) {
+                s_keyNav = false;
+                HideThumb();
+                return 0;
+            }
+            if (s_open && !s_preview && activation != WA_INACTIVE && (peer || s_hoverOpen)) {
+                // 碰边弹出时也可以先拿到焦点，实际点击后才停止监听鼠标移开。
+                if (activation == WA_CLICKACTIVE && s_hoverOpen) EndHoverOpen();
                 SetFocus(hwnd);
                 return 0;
             }
             if (s_open && s_trayMode) {
                 // 右键了托盘图标：系统托盘、程序的菜单拿走前台时不收起，WatchTrayMenu 等菜单关了再看。
                 // 又回到迷你任务栏上（点了它）就接着当平常的用
-                if (LOWORD(wParam) != WA_INACTIVE && !Tray_Busy()) {
+                if (activation != WA_INACTIVE && !Tray_Busy()) {
                     EndTrayMode();
                     SetFocus(hwnd);
                     Redraw();
@@ -6916,13 +7054,13 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             if (s_open && s_startMode) {
                 // 开始菜单拿走了前台：看着它，它关了再收起
-                if (LOWORD(wParam) == WA_INACTIVE) {
+                if (activation == WA_INACTIVE) {
                     HWND to = reinterpret_cast<HWND>(lParam);
                     if (IsStartUi(to)) NoteStartSeen(to);
                     return 0;
                 }
                 if (!s_startSeen) return 0;
-                if (LOWORD(wParam) == WA_CLICKACTIVE || MouseButtonDown()) {
+                if (activation == WA_CLICKACTIVE || MouseButtonDown()) {
                     // 开始菜单开着时点了迷你任务栏：开始菜单自己关了，接着当平常的迷你任务栏用
                     s_startClosedAt = NowMs();
                     EndStartMode();
@@ -6932,7 +7070,12 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 }
                 return 0;
             }
-            if (LOWORD(wParam) == WA_INACTIVE && s_open) {
+            if (activation == WA_INACTIVE && s_open) {
+                if (s_hoverOpen) {
+                    s_hideAlone = true;
+                    HideOne(L"碰边栏失去焦点，收起");
+                    return 0;
+                }
                 HWND to = reinterpret_cast<HWND>(lParam);
                 if (!to) to = GetForegroundWindow();
                 // 刚弹出就失去前台，又没按着鼠标键（不是用户点了别处）：点别处收起后再弹出时，
@@ -6944,9 +7087,10 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     SetTimer(hwnd, kTimerRefocus, kRefocusDelayMs, nullptr);
                     return 0;
                 }
-                Popup_Hide();
+                Popup_Hide(L"失去焦点，收起");
             }
             return 0;
+        }
 
         case WM_APP_FRAME:
             s_framePosted = false;
@@ -6975,7 +7119,10 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                             return tile.ContainsWindow(source);
                         })) break;
                     if (static_cast<ThumbEvent>(wParam) == ThumbEvent::Close) CloseWindows({source});
-                    else if (IsWindow(source)) ActivateWindow(source, false);
+                    else if (IsWindow(source)) {
+                        NotePanel(L"使用缩略图切换窗口");
+                        ActivateWindow(source, false);
+                    }
                     break;
                 }
             }
@@ -6983,30 +7130,24 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_TIMER:
             if (wParam == kTimerClock) {
-                if (s_dpiPending) RequestFrame();  // 拖拽或菜单关闭后再应用缩放
-                if (s_sliderOn[0] && s_drag != kVolumeTrack) RefreshVolume();  // 别处改了音量（键盘上的音量键）也跟着变
-                if (s_showBattery) s_battery = Battery_Get();
-                RefreshIme();
-                if (s_showMedia) Media_Query();
-                // Wi-Fi 刚打开、还没连上网络：每 2 秒再读一遍，连上了标题就显示网络名
-                const RadioInfo& wifi = s_radio[kRadioWifi];
-                if (std::find(s_radioIds, s_radioIds + s_radioCount, kRadioWifi) != s_radioIds + s_radioCount &&
-                    wifi.status == kRadioOn && !wifi.switching && wifi.network.empty() && s_radioPolls < 30 &&
-                    ++s_radioPolls % 2 == 0)
-                    Radios_Query(s_hwnd);
-                Redraw();
+                if (hwnd == s_statusTimerWindow) PollPanelStatus();
             } else if (wParam == kTimerIme) {
                 KillTimer(hwnd, kTimerIme);
                 RefreshOpenImeIndicators();
             } else if (wParam == kTimerRefocus) {
                 KillTimer(hwnd, kTimerRefocus);
-                if (s_open && GetForegroundWindow() != hwnd) {
+                const HWND fg = GetForegroundWindow();
+                if (s_open && fg != hwnd) {
+                    if (IsFullscreenApp(fg)) {
+                        Popup_Hide(L"前台是全屏应用，收起");
+                        return 0;
+                    }
                     if (!SetForegroundWindow(hwnd)) ForceForeground(hwnd);
                     if (GetForegroundWindow() == hwnd) {
                         SetFocus(hwnd);
                     } else {
                         Log(L"迷你任务栏没抢回前台，收起");
-                        Popup_Hide();
+                        Popup_Hide(L"恢复焦点失败，收起");
                     }
                 }
             } else if (wParam == kTimerPreview) {
@@ -7043,8 +7184,11 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_APP_MEDIA:
             if (s_open && s_showMedia) {
-                s_media = Media_Get();
-                Redraw();
+                MediaInfo fresh = Media_Get();
+                if (!(fresh == s_media)) {
+                    s_media = std::move(fresh);
+                    Redraw();
+                }
             }
             return 0;
 
@@ -7252,6 +7396,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             int hit = HitTest(x, y);
             if (hit >= 0) ActivateIndex(hit, (wParam & MK_SHIFT) != 0, true);
+            else if (s_open && !s_preview && control == kNone && TrayAt(x, y) < 0) Popup_Hide(L"点击栏内空白，收起");
             return 0;
         }
 
@@ -7349,6 +7494,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_KEYDOWN: {
+            if (!s_open || s_preview) return 0;
             // 短按 Win 弹出、开始菜单还没出来：回车、空格是要给开始菜单的（在 WM_CHAR 里记下），别打开或最小化选中的窗口
             if (s_compact && !s_startSeen && (s_startPending || s_startMode) && (wParam == VK_RETURN || wParam == VK_SPACE))
                 return 0;
@@ -7420,7 +7566,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         break;
                     }
                     // 先收起再把焦点交还给原来的窗口，随后的失活消息就不会当成“刚弹出就失去前台”
-                    Popup_Hide();
+                    Popup_Hide(L"按 Esc 收起");
                     if (s_prevForeground && IsWindow(s_prevForeground)) ForceForeground(s_prevForeground);
                     break;
             }
@@ -7428,7 +7574,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_CHAR: {
-            if (s_editing || s_trayPress.index >= 0) return 0;
+            if (!s_open || s_preview || s_editing || s_trayPress.index >= 0) return 0;
             if (!WindowsShown()) return 0;  // 窗口格子放到了另一条上：这一条不打字筛选
             wchar_t ch = static_cast<wchar_t>(wParam);
             if (s_compact) {  // 开始菜单模式没有显示打的字的地方：开始菜单还没出来就先记下，出来以后补发给它
@@ -7450,6 +7596,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else {
                 return 0;  // 回车、Esc、Tab 之类在 WM_KEYDOWN 里处理了
             }
+            if (s_hoverOpen) EndHoverOpen();
             ApplyFilter();
             return 0;
         }
@@ -7621,6 +7768,9 @@ void Popup_Init() {
 }
 
 void Popup_Destroy() {
+    Hook_WatchPopupClicks(false);
+    DiagnosticPopupState(false);
+    StopStatusTimer();
     s_editSession.reset();
     TrayDrag_End(false);
     for (int panel = kPopupPanelCount - 1; panel >= 0; --panel) {
@@ -7666,9 +7816,6 @@ HMONITOR MonitorForPopup(HWND fg, bool preview, bool startMenu = false) {
     return MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
 }
 
-// 弹出。preview：设置窗口里调大小时的预览，不抢前台。
-// startMenu：任务栏藏着时短按了 Win，只留一行格子（竖排时一列）贴着屏幕边弹出来，弹完打开开始菜单。
-// hover：鼠标停在屏幕边上弹出的，弹在鼠标所在的屏幕上，不抢前台，点了它才拿前台
 // 按这条边那份设置定下这次显示哪些模块，读好它们现在的状态（弹出时；预览时设置窗口里改了开关也再来一遍）
 void LoadModules(bool preview) {
     // 音量马上就能读到；亮度在后台读，读到之前先显示上次的值
@@ -7708,8 +7855,8 @@ void LoadModules(bool preview) {
     if (mods.media && !preview) Media_Query();
     s_showIme = mods.ime && !s_compact;
     RefreshIme();
-    s_battery = Battery_Get();
-    s_showBattery = mods.battery && !s_compact && s_battery.present;
+    s_battery = mods.battery && !s_compact ? Battery_Get() : BatteryInfo{};
+    s_showBattery = s_battery.present;
     s_hoverExtra = kExtraNone;
 
     // 托盘图标用后台读好的，弹出期间读到的新结果留到下次。
@@ -7724,9 +7871,35 @@ void LoadModules(bool preview) {
     if (mods.tray && !preview) Tray_Refresh();
 }
 
-// companion：跟着另一条一起弹出的（底部和侧边一起），不抢前台，点了它才拿前台
+void ShowPanelWindow(bool passive, bool hover) {
+    // 有窗口列表的栏需要键盘焦点才能打字筛选。前台是全屏应用时，碰边只显示面板。
+    const bool activate = !passive && (!hover || (WindowsShown() && !IsFullscreenApp(GetForegroundWindow())));
+    if (hover) {
+        s_hoverOpen = true;
+        s_hoverAwayAt = 0;
+        SetTimer(s_hwnd, kTimerHoverLeave, kHoverWatchMs, nullptr);
+    }
+    ShowWindow(s_hwnd, activate ? SW_SHOW : SW_SHOWNOACTIVATE);
+    if (!activate) {
+        if (hover) NotePanel(L"碰边显示，键盘焦点留在原窗口");
+        return;
+    }
+    ForceForeground(s_hwnd);
+    const HWND foreground = GetForegroundWindow();
+    if (foreground == s_hwnd) SetFocus(s_hwnd);
+    else {
+        NotePanel(L"未获得焦点");
+        Log(L"迷你任务栏没拿到前台，前台是 %ls %ls", GetClassNameStr(foreground).c_str(),
+            GetProcessPath(foreground).c_str());
+    }
+}
+
+// preview 是设置窗口的预览，startMenu 等弹出动画后打开系统开始菜单。
+// hover 是碰边单独弹出，companion 是跟着其它面板一起弹出。
 void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR openedStartOn, int placementOverride) {
     if (!s_hwnd) return;
+    const double requestedAt = preview ? -1 : NowMs();
+    if (!preview) DiagnosticPopupState(true);
     if (!preview) FinishEditing(false);
     s_preview = preview;
     EndHoverOpen();
@@ -7819,6 +7992,8 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
     s_open = true;
     s_hideAlone = false;
     s_shownAt = NowMs();
+    s_shownTick = GetTickCount64();
+    UpdatePopupClickWatch();
     s_refocused = false;
     s_anim = Anim::Showing;
     s_animStart = s_shownAt;
@@ -7828,29 +8003,18 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
     Render(SlideDistance(), 0);
     if (!preview) {
         RECT panel = PanelRectAt(s_L, s_pos);
+        s_metrics = {requestedAt, -1, -1, 0, 0, s_edge};
+        const wchar_t* source = hover ? L"碰边呼出" : startMenu ? L"随开始菜单呼出" : companion ? L"随同组呼出" : L"呼出";
+        DiagnosticNote(std::wstring(PanelName(s_edge)) + L" " + source + L"，" + MonitorLabel(mon));
         static const wchar_t* const kEdgeNames[] = {L"底边", L"左边", L"右边"};
         Log(L"迷你任务栏%ls弹出在%ls：面板 (%ld,%ld)-(%ld,%ld)，能用的地方 (%ld,%ld)-(%ld,%ld)，窗口 %zu 个，托盘 %zu 个",
             s_cur ? L"另一条" : L"", s_edge >= 0 && s_edge <= kEdgeRight ? kEdgeNames[s_edge] : L"?", panel.left,
             panel.top, panel.right, panel.bottom, s_bounds.left, s_bounds.top, s_bounds.right, s_bounds.bottom,
             s_items.size(), s_tray.size());
     }
-    if (preview || hover || companion || openedStartOn) {
-        ShowWindow(s_hwnd, SW_SHOWNOACTIVATE);
-        if (hover) {
-            s_hoverOpen = true;
-            s_hoverAwayAt = 0;
-            SetTimer(s_hwnd, kTimerHoverLeave, kHoverWatchMs, nullptr);
-        }
-    } else {
-        ShowWindow(s_hwnd, SW_SHOW);
-        ForceForeground(s_hwnd);
-        if (GetForegroundWindow() != s_hwnd)
-            Log(L"迷你任务栏没拿到前台，前台是 %ls %ls", GetClassNameStr(GetForegroundWindow()).c_str(),
-                GetProcessPath(GetForegroundWindow()).c_str());
-        SetFocus(s_hwnd);
-    }
+    ShowPanelWindow(preview || companion || openedStartOn, hover);
     RequestFrame();
-    SetTimer(s_hwnd, kTimerClock, 1000, nullptr);
+    if (!s_statusTimerWindow && SetTimer(s_hwnd, kTimerClock, 1000, nullptr)) s_statusTimerWindow = s_hwnd;
     if (s_showIme) QueueImeRefresh();
     if (!preview) Attention_Update();  // 这块屏上提醒的光让给迷你任务栏
 }
@@ -7858,7 +8022,7 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
 // 鼠标在不在这块屏幕上这一条迷你任务栏那条边上（最外面一排像素）。另一条只在设的是底部和侧边一起时才这样弹出
 bool AtPopupEdge(POINT pt, HMONITOR mon) {
     MONITORINFO mi = {sizeof(mi)};
-    if (!GetMonitorInfoW(mon, &mi)) return false;
+    if (!GetMonitorInfoW(mon, &mi) || !PtInRect(&mi.rcMonitor, pt)) return false;
     int placed = kEdgeBottom, align = kAlignSystem, offset = 500;
     PopupPlaceFor(mon, placed, align, offset);
     if (s_cur >= PopupBarCount(placed)) return false;
@@ -7907,20 +8071,16 @@ void WatchEdge() {
     Open(false, false, true);
 }
 
-// 鼠标停在边上弹出、还没点过它：鼠标离开迷你任务栏一会儿就收起。点了它（拿到了前台）以后照平常的来
+// 碰边弹出后还没操作过：鼠标离开屏幕边缘和面板一会儿就收起。
 void WatchHoverLeave() {
     if (!s_open || !s_hoverOpen) {
-        EndHoverOpen();
-        return;
-    }
-    if (GetForegroundWindow() == s_hwnd) {
         EndHoverOpen();
         return;
     }
     POINT pt{};
     if (!GetCursorPos(&pt)) return;
     RECT r = {s_pos.x, s_pos.y, s_pos.x + s_width, s_pos.y + s_height};
-    if (PtInRect(&r, pt) || Thumb_ContainsPoint(s_hwnd, pt) || s_menuOpen || s_drag != kNone ||
+    if (PtInRect(&r, pt) || AtPopupEdge(pt, s_monitor) || Thumb_ContainsPoint(s_hwnd, pt) || s_menuOpen || s_drag != kNone ||
         s_trayMode || s_trayPress.index >= 0) {
         s_hoverAwayAt = 0;
         return;
@@ -7932,7 +8092,10 @@ void WatchHoverLeave() {
     }
     if (now - s_hoverAwayAt < kHoverLeaveMs) return;
     Log(L"鼠标离开了迷你任务栏（鼠标停在边上弹出的），收起");
-    HideOne();
+    const HWND previous = GetForegroundWindow() == s_hwnd ? s_prevForeground : nullptr;
+    s_hideAlone = true;
+    HideOne(L"鼠标离开边缘，收起");
+    if (previous && IsWindowVisible(previous) && !IsIconic(previous)) ForceForeground(previous);
 }
 
 // 主的那条刚弹出来：设的是底部和侧边一起的话，另一条在同一块屏幕上跟着弹出（不抢前台）
@@ -8213,7 +8376,7 @@ void PreviewOne(int percent, int edge, int align, bool hold) {
 }
 
 // 收起这一条（有收起动画）
-void HideOne() {
+void HideOne(const wchar_t* reason) {
     if (!s_open) return;
     if (s_editing) FinishEditing(false);
     s_editHover = kPartNone;
@@ -8223,15 +8386,19 @@ void HideOne() {
     EndStartMode();
     EndTrayMode();
     EndHoverOpen();
+    HideThumb();
+    FinishPanelMetrics(reason);
     if (!s_preview) Log(L"迷你任务栏%ls收起（开了 %.0f 毫秒）", s_cur ? L"另一条" : L"", NowMs() - s_shownAt);
     s_open = false;
+    UpdatePopupClickWatch();
     bool atRest = s_anim == Anim::None;
     s_hideFromSlide = atRest ? 0 : s_lastSlide;
     s_hideFromAlpha = atRest ? 255 : s_lastAlpha;
     s_anim = Anim::Hiding;
     s_animStart = NowMs();
-    KillTimer(s_hwnd, kTimerClock);
+    StopStatusTimerIfIdle();
     KillTimer(s_hwnd, kTimerIme);
+    KillTimer(s_hwnd, kTimerRefocus);
     RequestFrame();
     if (!s_preview) Attention_Update();
 }
@@ -8270,11 +8437,50 @@ void Popup_EndPreview() {
     }
 }
 
-void Popup_Hide() {
+void Popup_Hide(const wchar_t* reason) {
     for (int panel : kPanelSlots) {
         InPanel in(panel);
         s_hideAlone = true;  // 已明确收起这一组，动画结束时不再收后来打开的面板
-        HideOne();
+        HideOne(reason);
+    }
+}
+
+std::wstring Popup_DiagnosticPerformance() {
+    std::wostringstream out;
+    out << std::fixed << std::setprecision(1);
+    const double now = NowMs();
+    for (int panel : kPanelSlots) {
+        InPanel in(panel);
+        if (s_metrics.started < 0) continue;
+        out << PanelName(s_metrics.edge) << L"最近一次打开";
+        if (s_metrics.firstFrameMs >= 0) out << L"，首帧 " << s_metrics.firstFrameMs << L" 毫秒";
+        const double elapsed = (s_metrics.elapsedMs >= 0 ? s_metrics.elapsedMs : now - s_metrics.started) / 1000;
+        out << L"，后台截图 " << s_metrics.captures << L" 次";
+        if (s_metrics.captures && elapsed > 0)
+            out << L"（" << s_metrics.captures / elapsed << L" 次/秒，平均 " << s_metrics.pixels / s_metrics.captures
+                << L" 像素/次）";
+        out << L"\r\n";
+    }
+    return out.str();
+}
+
+void Popup_OnMouseDown(POINT screen, DWORD messageTime) {
+    const HWND target = GetAncestor(WindowFromPoint(screen), GA_ROOT);
+    const ULONGLONG now = GetTickCount64();
+    const DWORD clickAge = static_cast<DWORD>(now) - messageTime;
+    bool dismiss = false;
+    for (int panel : kPanelSlots) {
+        InPanel in(panel);
+        if (!s_open || s_preview) continue;
+        if (target == s_hwnd || Thumb_ContainsPoint(s_hwnd, screen) || s_menuOpen || s_startMode ||
+            EditDragging() || s_drag != kNone || s_trayPress.index >= 0) return;
+        if (s_trayMode && (Tray_Busy() || Tray_MenuShowing() || Tray_IsMenuWindow(target))) return;
+        // 快速重新打开时，队列里可能还有上一次的点击。
+        dismiss |= clickAge <= now - s_shownTick;
+    }
+    if (dismiss) {
+        Log(L"点击迷你任务栏外侧，收起");
+        Popup_Hide(L"点击迷你栏外侧，收起");
     }
 }
 
@@ -8290,6 +8496,7 @@ void Popup_Edit() {
     }
     int panel = s_open ? 0 : OpenPeer();
     if (panel < 0) {
+        DiagnosticNote(L"从编辑设置呼出");
         ShowMain();
         StartEditing();
     } else {
@@ -8306,7 +8513,7 @@ void Popup_Toggle() {
         InPanel in(panel);
         if (s_open && !s_preview) open = true;  // 设置里的预览不算弹出着
     }
-    if (open) Popup_Hide();
+    if (open) Popup_Hide(L"再次触发，收起");
     else Popup_Show();
 }
 
@@ -8338,7 +8545,7 @@ void ToggleOneEdge(int edge) {
         s_hideAlone = true;
         int peer = OpenPeer();
         if (peer >= 0 && GetForegroundWindow() == s_hwnd) ForceForeground(s_panelHwnd[peer]);
-        HideOne();
+        HideOne(L"再次触发本栏快捷键，收起");
         return;
     }
     s_forceMonitor = mon;

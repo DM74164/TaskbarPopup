@@ -13,6 +13,8 @@ float scale = 1.25f;
 bool listAvailable = true;
 bool paintResponds = true;
 int wallpaperFrames = 0;
+std::wstring settingsDirectory;
+int desktopQueries = 0;
 
 enum class Operation { HideCover, ShowIcons, RedrawIcons, CaptureWallpaper, CaptureIcons, CaptureFailed, Frame, ClearRecoveryFlag };
 std::vector<Operation> operations;
@@ -64,6 +66,15 @@ BOOL WINAPI DesktopMonitorInfo(HMONITOR monitor, LPMONITORINFO info) {
 
 float DesktopScale(HMONITOR) { return scale; }
 int WINAPI DesktopMetrics(int index) { return index == SM_CMONITORS ? 1 : ::GetSystemMetrics(index); }
+SHORT WINAPI DesktopKeyState(int) { return 0; }
+
+HRESULT WINAPI DesktopOpenShell(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*) {
+    ++desktopQueries;
+    return E_NOINTERFACE;
+}
+
+std::wstring DesktopSettingsDir() { return settingsDirectory; }
+std::wstring DesktopSettingsFile() { return settingsDirectory + L"\\settings.ini"; }
 
 void RecordDesktopHidden(bool hidden) {
     if (!hidden) operations.push_back(Operation::ClearRecoveryFlag);
@@ -84,7 +95,15 @@ void RecordDesktopHidden(bool hidden) {
 #define GetMonitorInfoW DesktopMonitorInfo
 #define MonitorScale DesktopScale
 #define SetDesktopIconsHiddenFlag RecordDesktopHidden
+#define GetAsyncKeyState DesktopKeyState
+#define CoCreateInstance DesktopOpenShell
+#define SettingsDir DesktopSettingsDir
+#define SettingsFile DesktopSettingsFile
 #include "../src/desktop_icons.cpp"
+#undef SettingsFile
+#undef SettingsDir
+#undef CoCreateInstance
+#undef GetAsyncKeyState
 #undef SetDesktopIconsHiddenFlag
 #undef MonitorScale
 #undef GetMonitorInfoW
@@ -101,9 +120,13 @@ void RecordDesktopHidden(bool hidden) {
 
 void CheckDesktopRestore(Checks& checks) {
     using namespace app;
-    wchar_t directory[MAX_PATH]{}, journal[MAX_PATH]{};
+    wchar_t directory[MAX_PATH]{}, fixture[MAX_PATH]{};
     const DWORD dirLength = GetTempPathW(ARRAYSIZE(directory), directory);
-    if (dirLength && dirLength < ARRAYSIZE(directory) && GetTempFileNameW(directory, L"tbp", 0, journal)) {
+    s_session = 5;
+    if (dirLength && dirLength < ARRAYSIZE(directory) && GetTempFileNameW(directory, L"tbp", 0, fixture) &&
+        DeleteFileW(fixture) && CreateDirectoryW(fixture, nullptr)) {
+        settingsDirectory = fixture;
+        const std::wstring journal = RecoveryPath();
         const std::wstring key = L"屏幕\\Display1，125%";
         const std::wstring name = L"C:\\桌面\\应用 快捷方式.lnk";
         const std::vector<IconPos> recorded = {{nullptr, {-220, 140}, name},
@@ -112,26 +135,84 @@ void CheckDesktopRestore(Checks& checks) {
         checks.Expect(WriteRecovery(journal, key, recorded), "persist the pre-transition desktop layout");
         checks.Expect(!WriteRecovery(journal, key, {{nullptr, {20, 20}, {}}}),
                       "an empty capture does not replace a usable recovery record");
-        std::wstring savedKey;
-        IconPositions restored;
-        checks.Expect(ReadRecovery(journal, savedKey, restored) && savedKey == key && restored.size() == 2,
+        RecoveryRecord restored;
+        checks.Expect(ReadRecovery(journal, restored) && restored.key == key && restored.positions.size() == 2 &&
+                          restored.explorer == 0,
                       "recover only distinct identities with the original display key");
-        auto original = restored.find(name);
-        checks.Expect(original != restored.end() && original->second.x == -220 && original->second.y == 140,
+        auto original = restored.positions.find(name);
+        checks.Expect(original != restored.positions.end() && original->second.x == -220 && original->second.y == 140,
                       "Unicode shell names and negative monitor coordinates round-trip after restart");
-        restored.erase(name);
-        checks.Expect(!CommitRecovery(journal, key, restored), "a partial restore still has pending icons");
-        restored.clear();
-        checks.Expect(ReadRecovery(journal, savedKey, restored) && savedKey == key && restored.size() == 1 &&
-                          restored.count(L"::{ShellIcon}") == 1,
-                      "late-loading icons retain saved coordinates without replaying already restored icons");
-        restored.clear();
-        checks.Expect(CommitRecovery(journal, key, restored) && GetFileAttributesW(journal) == INVALID_FILE_ATTRIBUTES,
-                      "the recovery record is removed after the last pending icon is restored");
-        DeleteFileW(journal);
+        constexpr ULONGLONG previousExplorer = 134258840000000000;
+        constexpr ULONGLONG newExplorer = previousExplorer + 10000000;
+        checks.Expect(ConfirmRecovery(journal, restored, previousExplorer), "keep a usable checkpoint after successful restore");
+        restored = {};
+        checks.Expect(ReadRecovery(journal, restored) && restored.key == key && restored.positions.size() == 2 &&
+                          restored.positions.count(name) == 1 && restored.positions.count(L"::{ShellIcon}") == 1,
+                      "keep all icon positions for another Explorer restart, including a late-loading icon");
+        checks.Expect(CheckpointIsCurrent(restored, previousExplorer) && !CheckpointIsCurrent(restored, newExplorer) &&
+                          !CheckpointIsCurrent(restored, 0),
+                      "only a new Explorer can replay a confirmed checkpoint");
+
+        ExtendLayoutRecovery(s_session, 10000);
+        checks.Expect(!s_startupRecovery.timer, "an Explorer restart during use does not start a checkpoint restore");
+        desktopQueries = 0;
+        Save(s_session);
+        checks.Expect(desktopQueries == 1, "entering fullscreen opens the desktop only to capture the current layout");
+        checks.Expect(ReadRecovery(journal, restored) && restored.explorer == previousExplorer,
+                      "an unavailable desktop does not replace the saved checkpoint");
+        s_snapshot = true;
+        s_savedList = kIcons;
+        RestoreDesktop(s_session);
+        checks.Expect(!s_startupRecovery.timer, "leaving fullscreen after a failed capture does not replay an older layout");
+        listAvailable = false;
+        s_snapshot = true;
+        RestoreDesktop(s_session);
+        checks.Expect(!s_startupRecovery.timer, "losing the desktop list without a current capture does not start recovery");
+        desktopQueries = 0;
+        checks.Expect(RecoverLayout(s_session, false, true) && desktopQueries == 0,
+                      "recovery limited to an interrupted transition skips a confirmed checkpoint");
+        checks.Expect(!RecoverLayout(s_session, true, false) && desktopQueries == 1,
+                      "startup may still try the confirmed layout once Explorer is ready");
+
+        checks.Expect(WriteRecovery(journal, key, recorded) && ReadRecovery(journal, restored) &&
+                          !CheckpointIsCurrent(restored, previousExplorer),
+                      "a pending fullscreen layout can still recover after an app restart in the same Explorer");
+        desktopQueries = 0;
+        checks.Expect(!RecoverLayout(s_session, false, false) && desktopQueries == 1,
+                      "an interrupted transition is eligible for recovery");
+        s_snapshot = true;
+        s_savedList = kIcons;
+        s_recoveryWritten = true;
+        RestoreDesktop(s_session);
+        checks.Expect(s_startupRecovery.timer && !s_startupRecovery.includeCheckpoint,
+                      "losing the desktop list can recover the current fullscreen capture");
+        StopStartupRecovery();
+        listAvailable = true;
+        DeleteFileW(journal.c_str());
+        RemoveDirectoryW(fixture);
     } else {
         checks.Expect(false, "create an isolated desktop recovery record");
     }
+
+    const DWORD started = 10000;
+    StartupRecovery startup{1, 5, started, started - kStartupRetryMs};
+    checks.Expect(startup.Due(started + 200) && !startup.Final(started + 200), "restore early without closing recovery");
+    startup.checked = started + 3000;
+    checks.Expect(startup.Due(started + 4000) && !startup.Final(started + 4000),
+                  "recover again after the delayed Explorer desktop reload");
+    s_startupRecovery = startup;
+    ExtendLayoutRecovery(s_session + 1, started + 5100);
+    checks.Expect(s_startupRecovery.started == started, "a taskbar-ready notification from another session is ignored");
+    ExtendLayoutRecovery(s_session, started + 5100);
+    startup = s_startupRecovery;
+    s_startupRecovery = {};
+    startup.checked = started + 7800;
+    checks.Expect(startup.Due(started + 8800) && !startup.Final(started + 8800),
+                  "the post-taskbar recovery window covers a reload more than eight seconds after app startup");
+    startup.started = started;
+    startup.checked = started + kStartupRecoveryMs - 200;
+    checks.Expect(startup.Due(started + kStartupRecoveryMs) && startup.Final(started + kStartupRecoveryMs),
+                  "run a final verification even after a recent retry");
 
     s_savedList = kIcons;
     s_savedListRect = s_savedScreen = kDesktop;
@@ -156,7 +237,6 @@ void CheckDesktopRestore(Checks& checks) {
                   "an incomplete layout cannot use an old screenshot to cover a live redraw");
     s_icons.clear();
 
-    s_session = 5;
     s_snapshot = true;
     s_cover = kCover;
     s_coverShown = true;

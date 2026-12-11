@@ -39,6 +39,8 @@ constexpr UINT kCmdCover = WM_APP + 8;    // 要回到桌面了：照片重新�
 // 上次关掉以后还没摆完又打开了自动隐藏：记下的位置接着用，图标已经显示回来的话重新拍照、藏起
 constexpr UINT kCmdRehide = WM_APP + 9;
 constexpr UINT kCmdDisplay = WM_APP + 10;  // 显示配置变了：旧照片作废，藏着的图标马上显示
+constexpr UINT kCmdSaveCheckpoint = WM_APP + 11;
+constexpr UINT kCmdTaskbarReady = WM_APP + 12;
 constexpr wchar_t kCoverClass[] = L"TaskbarPopupDesktopCover";
 
 struct IconPos {
@@ -88,17 +90,24 @@ RECT s_savedScreen = {};
 float s_savedScale = 1;
 std::wstring s_recoveryKey;
 bool s_recoveryWritten = false;
-bool s_wroteRecoveryThisProcess = false;  // 正常的新一轮以当前桌面为准，避免重用本进程上一轮的旧记录
-std::atomic<bool> s_preserveRecovery{false};
+bool s_saveLayoutOnExit = false;  // 主线程在退出时安排记录
+ULONGLONG s_recoveryTouchedExplorer = 0;  // 启动恢复期间用户操作过桌面，这一轮以用户的位置为准
 
 constexpr wchar_t kRecoveryFormat[] = L"TaskbarPopup desktop layout 1";
+constexpr wchar_t kCheckpointFormat[] = L"TaskbarPopup desktop layout 2";
 constexpr DWORD kRecoveryLimit = 2 * 1024 * 1024;
 
 std::wstring RecoveryPath() { return SettingsDir() + L"\\desktop-layout.pending"; }
 
 using IconPositions = std::unordered_map<std::wstring, POINT>;
 
-bool ReadRecovery(const std::wstring& path, std::wstring& layoutKey, IconPositions& positions) {
+struct RecoveryRecord {
+    std::wstring key;
+    IconPositions positions;
+    ULONGLONG explorer = 0;  // 0 表示全屏切换尚未确认还原，其余为已确认布局的 Explorer 启动时间
+};
+
+bool ReadRecovery(const std::wstring& path, RecoveryRecord& record) {
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
@@ -114,23 +123,28 @@ bool ReadRecovery(const std::wstring& path, std::wstring& layoutKey, IconPositio
     CloseHandle(file);
     if (data.empty()) return false;
     std::wistringstream input(data);
-    std::wstring header, key;
-    if (!std::getline(input, header) || header != kRecoveryFormat || !(input >> std::quoted(key)) || key.empty())
+    std::wstring header;
+    RecoveryRecord parsed;
+    if (!std::getline(input, header)) return false;
+    if (header == kCheckpointFormat) {
+        if (!(input >> parsed.explorer) || !parsed.explorer) return false;
+    } else if (header != kRecoveryFormat) {
         return false;
-    IconPositions parsed;
+    }
+    if (!(input >> std::quoted(parsed.key)) || parsed.key.empty()) return false;
     while (input >> std::ws && !input.eof()) {
         std::wstring name;
         POINT pt{};
-        if (!(input >> std::quoted(name) >> pt.x >> pt.y) || name.empty() || !parsed.emplace(std::move(name), pt).second)
+        if (!(input >> std::quoted(name) >> pt.x >> pt.y) || name.empty() || !parsed.positions.emplace(std::move(name), pt).second)
             return false;
     }
-    if (parsed.empty()) return false;
-    layoutKey = std::move(key);
-    positions = std::move(parsed);
+    if (parsed.positions.empty()) return false;
+    record = std::move(parsed);
     return true;
 }
 
-bool WriteRecovery(const std::wstring& path, const std::wstring& layoutKey, const std::vector<IconPos>& icons) {
+bool WriteRecovery(const std::wstring& path, const std::wstring& layoutKey, const std::vector<IconPos>& icons,
+                   ULONGLONG explorer = 0) {
     if (layoutKey.empty()) return false;
     std::unordered_map<std::wstring, const IconPos*> names;
     for (const IconPos& icon : icons) {
@@ -139,7 +153,9 @@ bool WriteRecovery(const std::wstring& path, const std::wstring& layoutKey, cons
         if (!inserted) entry->second = nullptr;
     }
     std::wostringstream out;
-    out << kRecoveryFormat << L'\n' << std::quoted(layoutKey) << L'\n';
+    out << (explorer ? kCheckpointFormat : kRecoveryFormat) << L'\n';
+    if (explorer) out << explorer << L'\n';
+    out << std::quoted(layoutKey) << L'\n';
     bool haveIcons = false;
     for (const auto& [name, icon] : names) {
         if (!icon) continue;
@@ -160,14 +176,27 @@ bool WriteRecovery(const std::wstring& path, const std::wstring& layoutKey, cons
     return false;
 }
 
-// 只移除已核对的位置。未枚举出来的图标可能还在加载，保留到下一轮。
-bool CommitRecovery(const std::wstring& path, const std::wstring& key, const IconPositions& pending) {
-    if (pending.empty()) return DeleteFileW(path.c_str()) != FALSE;
+bool ConfirmRecovery(const std::wstring& path, const RecoveryRecord& record, ULONGLONG explorer) {
+    if (!explorer) return false;
     std::vector<IconPos> icons;
-    icons.reserve(pending.size());
-    for (const auto& [name, pt] : pending) icons.push_back({nullptr, pt, name});
-    WriteRecovery(path, key, icons);
-    return false;
+    icons.reserve(record.positions.size());
+    for (const auto& [name, pt] : record.positions) icons.push_back({nullptr, pt, name});
+    return WriteRecovery(path, record.key, icons, explorer);
+}
+
+ULONGLONG ExplorerStarted(HWND window) {
+    DWORD pid = 0;
+    if (!GetWindowThreadProcessId(window, &pid) || !pid) return 0;
+    HANDLE explorer = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!explorer) return 0;
+    FILETIME start{}, end{}, kernel{}, user{};
+    const bool read = GetProcessTimes(explorer, &start, &end, &kernel, &user) != FALSE;
+    CloseHandle(explorer);
+    return read ? (static_cast<ULONGLONG>(start.dwHighDateTime) << 32) | start.dwLowDateTime : 0;
+}
+
+bool CheckpointIsCurrent(const RecoveryRecord& record, ULONGLONG explorer) {
+    return explorer && record.explorer == explorer;
 }
 
 // 用完自动 Release 的接口指针
@@ -828,24 +857,65 @@ bool ReadDesktopIcons(IFolderView* view, std::vector<IconPos>& icons, bool names
     }
 }
 
+// 关机前保存用户随后手动调整的位置。仍在恢复中的旧布局留给下次启动。
+void SaveCheckpoint(UINT session, bool requireCurrent) {
+    if (!Current(session) || DesktopPressed()) return;
+    Ref<IFolderView> view;
+    if (!DesktopView(view)) return;
+    const HWND list = IconList(view.p);
+    const ULONGLONG explorer = ExplorerStarted(list);
+    if (!explorer) return;
+    const std::wstring path = RecoveryPath();
+    RecoveryRecord old;
+    if (requireCurrent && ReadRecovery(path, old) && !CheckpointIsCurrent(old, explorer) &&
+        s_recoveryTouchedExplorer != explorer)
+        return;
+    const HRESULT arrange = view->GetAutoArrange();
+    if (arrange == S_OK) {
+        if (Current(session)) DeleteFileW(path.c_str());
+        return;
+    }
+    const std::wstring key = RecoveryLayoutKey(view.p, list);
+    if (arrange != S_FALSE || key.empty()) return;
+    std::vector<IconPos> icons;
+    if (!ReadDesktopIcons(view.p, icons, true)) return;
+    int count = 0;
+    if (!icons.empty() && SUCCEEDED(view->ItemCount(SVGIO_ALLVIEW, &count)) && count == static_cast<int>(icons.size()) &&
+        key == RecoveryLayoutKey(view.p, list) && ExplorerStarted(list) == explorer && Current(session) && !DesktopPressed() &&
+        WriteRecovery(path, key, icons, explorer))
+        Log(L"已确认桌面图标布局，保留 %zu 个位置供下次开机恢复", icons.size());
+    ClearIconPositions(icons);
+}
+
 // 恢复时只匹配当前由 Explorer 枚举出来的图标，不把磁盘上的名称交给 Shell 打开。
-bool RecoverLayout(UINT session, bool preparing = false) {
+bool RecoverLayout(UINT session, bool includeCheckpoint, bool confirm) {
     const std::wstring path = RecoveryPath();
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
     if (!Current(session) || DesktopPressed()) return false;
-    std::wstring savedKey;
-    IconPositions positions;
-    if (!ReadRecovery(path, savedKey, positions)) return true;
+    RecoveryRecord record;
+    if (!ReadRecovery(path, record)) return true;
+    if (record.explorer && !includeCheckpoint) return true;
     Ref<IFolderView> view;
-    if (!DesktopView(view)) return false;
+    if (!DesktopView(view)) {
+        if (confirm) Log(L"恢复桌面图标：资源管理器的桌面列表还未就绪，保留布局记录");
+        return false;
+    }
     HWND list = IconList(view.p);
+    const ULONGLONG explorer = ExplorerStarted(list);
+    if (CheckpointIsCurrent(record, explorer) || (explorer && explorer == s_recoveryTouchedExplorer)) return true;
+    if (record.explorer && !explorer) return false;
     std::wstring currentKey = RecoveryLayoutKey(view.p, list);
     if (currentKey.empty()) return false;
-    if (currentKey != savedKey) return preparing;  // 启动时工作区可能没就绪，正常隐藏前则以当前布局为准
-    if (view->GetAutoArrange() == S_OK) {
-        DeleteFileW(path.c_str());
+    if (currentKey != record.key) {
+        if (confirm) Log(L"恢复桌面图标：显示配置与保存时不同，保留布局记录");
+        return false;
+    }
+    const HRESULT arrange = view->GetAutoArrange();
+    if (arrange == S_OK) {
+        if (Current(session)) DeleteFileW(path.c_str());
         return true;
     }
+    if (arrange != S_FALSE) return false;
     std::vector<IconPos> icons;
     if (!ReadDesktopIcons(view.p, icons, true) || icons.empty()) return false;
     std::unordered_map<std::wstring, size_t> counts;
@@ -855,21 +925,20 @@ bool RecoverLayout(UINT session, bool preparing = false) {
     int moved = 0;
     bool complete = true;
     for (const IconPos& icon : icons) {
-        if (complete && Current(session) && (!preparing || !Discarded(session)) && !DesktopPressed()) {
-            auto saved = positions.find(icon.name);
-            if (saved != positions.end() && counts[icon.name] == 1) {
-                POINT pt = saved->second;
-                verify.push_back(&icon);
-                if (icon.pt.x != pt.x || icon.pt.y != pt.y) {
-                    PCUITEMID_CHILD child = icon.pidl;
-                    if (SUCCEEDED(view->SelectAndPositionItems(1, &child, &pt, SVSI_POSITIONITEM)))
-                        ++moved;
-                    else
-                        complete = false;
-                }
-            }
-        } else {
+        if (!complete || !Current(session) || DesktopPressed()) {
             complete = false;
+            break;
+        }
+        auto saved = record.positions.find(icon.name);
+        if (saved == record.positions.end() || counts[icon.name] != 1) continue;
+        POINT pt = saved->second;
+        verify.push_back(&icon);
+        if (icon.pt.x != pt.x || icon.pt.y != pt.y) {
+            PCUITEMID_CHILD child = icon.pidl;
+            if (SUCCEEDED(view->SelectAndPositionItems(1, &child, &pt, SVSI_POSITIONITEM)))
+                ++moved;
+            else
+                complete = false;
         }
     }
     for (const IconPos* icon : verify) {
@@ -878,24 +947,28 @@ bool RecoverLayout(UINT session, bool preparing = false) {
             break;
         }
         POINT actual;
-        auto saved = positions.find(icon->name);
+        auto saved = record.positions.find(icon->name);
         complete = SUCCEEDED(view->GetItemPosition(icon->pidl, &actual)) &&
                    actual.x == saved->second.x && actual.y == saved->second.y;
-        if (complete) positions.erase(saved);
     }
     const size_t matched = verify.size();
     ClearIconPositions(icons);
-    if (!complete || RecoveryLayoutKey(view.p, list) != savedKey || !Current(session) ||
-        (preparing && Discarded(session)) || DesktopPressed())
+    if (!complete || RecoveryLayoutKey(view.p, list) != record.key || ExplorerStarted(list) != explorer || !Current(session) ||
+        DesktopPressed())
         return false;
-    if (!matched) return preparing;
-    Log(L"从上次运行恢复桌面图标，核对 %zu 个，归位 %d 个，待匹配 %zu 个", matched, moved, positions.size());
-    const bool consumed = CommitRecovery(path, savedKey, positions);
-    return consumed || preparing;  // 正常隐藏前可用此时完整枚举的布局更新记录（图标也可能已被删除）
+    if (!matched) {
+        if (confirm) Log(L"恢复桌面图标：当前列表未匹配到已保存的图标");
+        return false;
+    }
+    if (moved || confirm)
+        Log(L"从记录恢复桌面图标，核对 %zu 个，归位 %d 个，待匹配 %zu 个", matched, moved,
+            record.positions.size() - matched);
+    // 初始化期间桌面列表可能被重新加载。保留完整坐标，最后一次核对完才标记为当前 Explorer 的布局。
+    return confirm && ConfirmRecovery(path, record, explorer);
 }
 
 void Save(UINT session) {
-    const bool mayReplaceRecovery = s_wroteRecoveryThisProcess || RecoverLayout(session, true);
+    // 常规全屏切换以当前桌面为准。历史布局只由恢复流程读取。
     Clear();
     s_savedList = nullptr;
     s_savedListRect = s_savedWork = s_savedScreen = {};
@@ -906,11 +979,14 @@ void Save(UINT session) {
         Log(L"找不到桌面，不记图标位置");
     } else {
         // 自动排列时图标的位置由顺序决定，工作区变回来以后自己就排回去了，不用摆；位置照样记下，用来判断排好了没有
-        const bool autoArrange = view->GetAutoArrange() == S_OK;
-        if (autoArrange) Log(L"桌面图标是自动排列的，不用摆回去");
+        const HRESULT arrange = view->GetAutoArrange();
+        if (arrange == S_OK) Log(L"桌面图标是自动排列的，不用摆回去");
         s_savedList = IconList(view.p);
-        if (!autoArrange && mayReplaceRecovery) s_recoveryKey = RecoveryLayoutKey(view.p, s_savedList);
-        if (!ReadDesktopIcons(view.p, s_icons, !s_recoveryKey.empty())) ReadDesktopIcons(view.p, s_icons, false);
+        if (arrange == S_FALSE) s_recoveryKey = RecoveryLayoutKey(view.p, s_savedList);
+        if (!ReadDesktopIcons(view.p, s_icons, !s_recoveryKey.empty())) {
+            s_recoveryKey.clear();
+            ReadDesktopIcons(view.p, s_icons, false);
+        }
         Log(L"记下 %d 个桌面图标的位置，用了 %.0f 毫秒", static_cast<int>(s_icons.size()), NowMs() - start);
         if (s_savedList) {
             MONITORINFO mi = {sizeof(mi)};
@@ -921,12 +997,12 @@ void Save(UINT session) {
                 s_savedScreen = mi.rcMonitor;
                 s_savedScale = MonitorScale(monitor);
             }
-            if (!s_recoveryKey.empty() && Current(session) && !Discarded(session)) {
+            int count = 0;
+            if (!s_recoveryKey.empty() && !s_icons.empty() && SUCCEEDED(view->ItemCount(SVGIO_ALLVIEW, &count)) &&
+                count == static_cast<int>(s_icons.size()) && s_recoveryKey == RecoveryLayoutKey(view.p, s_savedList) &&
+                Current(session) && !Discarded(session)) {
                 s_recoveryWritten = WriteRecovery(RecoveryPath(), s_recoveryKey, s_icons);
-                if (s_recoveryWritten) {
-                    s_wroteRecoveryThisProcess = true;
-                    Log(L"已保存桌面图标布局，供意外退出或重启后恢复");
-                }
+                if (s_recoveryWritten) Log(L"已保存本次全屏切换前的桌面图标位置");
             }
             // 照片也要在打开自动隐藏之前拍：一打开资源管理器就开始挪图标，这时再找桌面、拍照都要排队等它，拍到的已经挪了
             if (WillHide(s_savedList)) Capture(s_savedList);
@@ -1000,11 +1076,66 @@ bool Wait(DWORD ms, UINT session, bool* pressed = nullptr) {
     return Current(session);
 }
 
-void RecoverStartupLayout(UINT session) {
-    bool pressed = false;
-    // Explorer 的任务栏和桌面列表可能先后就绪。
-    for (int attempt = 0; attempt < 4 && Wait(250, session, &pressed) && !pressed; ++attempt)
-        if (RecoverLayout(session)) return;
+constexpr UINT kStartupPollMs = 200;
+constexpr DWORD kStartupRetryMs = 1000;
+constexpr DWORD kStartupRecoveryMs = 8000;
+
+struct StartupRecovery {
+    UINT_PTR timer = 0;
+    UINT session = 0;
+    DWORD started = 0;
+    DWORD checked = 0;
+    bool includeCheckpoint = false;
+
+    bool Final(DWORD now) const { return now - started >= kStartupRecoveryMs; }
+    bool Due(DWORD now) const { return Final(now) || now - checked >= kStartupRetryMs; }
+} s_startupRecovery;
+
+void StopStartupRecovery() {
+    if (s_startupRecovery.timer) KillTimer(nullptr, s_startupRecovery.timer);
+    s_startupRecovery = {};
+}
+
+void StartLayoutRecovery(UINT session, bool includeCheckpoint) {
+    if (!Current(session)) return;
+    const DWORD now = GetTickCount();
+    StopStartupRecovery();
+    // Explorer 可能先显示上一份列表，任务栏就绪数秒后再清空、重新加载。定时检查不占住图标线程。
+    s_startupRecovery = {SetTimer(nullptr, 0, kStartupPollMs, nullptr), session, now, now - kStartupRetryMs, includeCheckpoint};
+    if (!s_startupRecovery.timer && !GetRestoreAutoHideFlag()) RecoverLayout(session, includeCheckpoint, false);
+}
+
+void ExtendLayoutRecovery(UINT session, DWORD now) {
+    // Explorer 运行中重启也会发任务栏就绪通知，只延长已经在等待的恢复。
+    if (s_startupRecovery.timer && s_startupRecovery.session == session && !s_startupRecovery.Final(now) && Current(session))
+        s_startupRecovery.started = now;
+}
+
+void PollStartupRecovery(DWORD now) {
+    if (!Current(s_startupRecovery.session)) {
+        StopStartupRecovery();
+        return;
+    }
+    if (DesktopPressed()) {
+        s_recoveryTouchedExplorer = ExplorerStarted(GetShellWindow());
+        StopStartupRecovery();
+        return;
+    }
+    const bool final = s_startupRecovery.Final(now);
+    if (GetRestoreAutoHideFlag()) {
+        if (final) StopStartupRecovery();
+        return;
+    }
+    if (!s_startupRecovery.Due(now)) return;
+    s_startupRecovery.checked = now;
+    if (s_startupRecovery.includeCheckpoint && GetFileAttributesW(RecoveryPath().c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (final) {
+            SaveCheckpoint(s_startupRecovery.session, true);
+            StopStartupRecovery();
+        }
+        return;
+    }
+    if (RecoverLayout(s_startupRecovery.session, s_startupRecovery.includeCheckpoint, final) || final) StopStartupRecovery();
 }
 
 // 用户正在桌面上按着鼠标：等松开，最多 10 秒
@@ -1090,17 +1221,23 @@ void Done(UINT session) {
     }
 }
 
-void RemoveRestoredRecovery(UINT session, bool pressed) {
-    if (!s_recoveryWritten || s_preserveRecovery || !SavedLayoutMatches()) return;
-    const bool restored = pressed || AtSaved(Read());
-    if (restored && !s_preserveRecovery && Current(session)) DeleteFileW(RecoveryPath().c_str());
+void KeepRestoredLayout(UINT session, bool pressed) {
+    if (!s_recoveryWritten || !Current(session) || !SavedLayoutMatches()) return;
+    if (pressed) {
+        SaveCheckpoint(session, false);  // 保留用户这一轮拖过的图标位置
+        return;
+    }
+    const ULONGLONG explorer = ExplorerStarted(s_savedList);
+    if (explorer && AtSaved(Read()) && SavedLayoutMatches() && Current(session) &&
+        WriteRecovery(RecoveryPath(), s_recoveryKey, s_icons, explorer))
+        Log(L"桌面图标已归位，保留已验证的布局供下次开机恢复");
 }
 
 void RestoreDesktop(UINT session) {
     if (Current(session) && s_savedList && !IsWindow(s_savedList)) {
         Recover();
-        s_wroteRecoveryThisProcess = false;  // 新的桌面列表可能只加载了部分图标
-        RecoverStartupLayout(session);
+        // 桌面列表消失时，只接回本次全屏切换写下的待恢复布局。
+        if (s_recoveryWritten) StartLayoutRecovery(session, false);
         Done(session);
         return;
     }
@@ -1114,7 +1251,7 @@ void RestoreDesktop(UINT session) {
         // 多屏时图标一直显示，保留延迟重排的检查，并避开用户刚拖过的图标。
         if (!wasHidden && !s_layout.empty() && Wait(1000, session, &pressed) && WaitReleased(session, pressed))
             if (int moved = Restore(session, pressed ? &s_layout : nullptr)) Log(L"又摆回 %d 个桌面图标", moved);
-        RemoveRestoredRecovery(session, pressed);
+        KeepRestoredLayout(session, pressed);
     }
     Done(session);
 }
@@ -1131,6 +1268,9 @@ DWORD WINAPI ThreadProc(LPVOID ready) {
         }
         if (s_quit) continue;
         switch (msg.message) {
+            case WM_TIMER:
+                if (s_startupRecovery.timer && msg.wParam == s_startupRecovery.timer) PollStartupRecovery(GetTickCount());
+                break;
             case kCmdSave: {
                 Save(static_cast<UINT>(msg.wParam));
                 // 照片现在就垫上：回到桌面时不管多快都不会先露出没有图标的桌面。藏好了再让动画线程去开自动隐藏，
@@ -1188,7 +1328,7 @@ DWORD WINAPI ThreadProc(LPVOID ready) {
             case kCmdFinish: {
                 UINT session = static_cast<UINT>(msg.wParam);
                 bool pressed = false;
-                if (RestoreWhenSettled(session, pressed)) RemoveRestoredRecovery(session, pressed);
+                if (RestoreWhenSettled(session, pressed)) KeepRestoredLayout(session, pressed);
                 ShowIcons();
                 Done(session);
                 break;
@@ -1197,10 +1337,17 @@ DWORD WINAPI ThreadProc(LPVOID ready) {
                 Recover();
                 break;
             case kCmdRecoverLayout:
-                if (!s_wroteRecoveryThisProcess) RecoverStartupLayout(static_cast<UINT>(msg.wParam));
+                StartLayoutRecovery(static_cast<UINT>(msg.wParam), msg.lParam != 0);
+                break;
+            case kCmdTaskbarReady:
+                ExtendLayoutRecovery(static_cast<UINT>(msg.wParam), GetTickCount());
+                break;
+            case kCmdSaveCheckpoint:
+                if (!GetRestoreAutoHideFlag()) SaveCheckpoint(static_cast<UINT>(msg.wParam), true);
                 break;
         }
     }
+    StopStartupRecovery();
     if (!s_quit) ShowIcons();
     else if (IsWindow(s_hiddenList)) ShowWindowAsync(s_hiddenList, SW_SHOWNA);  // 主线程不等了：直接显示，不淡出
     HideCover();
@@ -1299,13 +1446,19 @@ void DesktopIcons_Recover() {
     if (EnsureThread()) PostThreadMessageW(s_threadId, kCmdRecover, 0, 0);
 }
 
-void DesktopIcons_RecoverLayout() {
-    if (GetRestoreAutoHideFlag() || GetFileAttributesW(RecoveryPath().c_str()) == INVALID_FILE_ATTRIBUTES) return;
+void DesktopIcons_RecoverLayoutAtStartup() {
+    const bool includeCheckpoint = g_settings.autoHideOnFullscreen;
+    if (!includeCheckpoint && GetFileAttributesW(RecoveryPath().c_str()) == INVALID_FILE_ATTRIBUTES) return;
     std::lock_guard<std::mutex> guard(s_lock);
-    if (!s_snapshot && EnsureThread()) PostThreadMessageW(s_threadId, kCmdRecoverLayout, s_session, 0);
+    if (!s_snapshot && EnsureThread()) PostThreadMessageW(s_threadId, kCmdRecoverLayout, s_session, includeCheckpoint);
 }
 
-void DesktopIcons_PreserveRecoveryOnShutdown() { s_preserveRecovery = true; }
+void DesktopIcons_TaskbarReady() {
+    std::lock_guard<std::mutex> guard(s_lock);
+    if (s_thread) PostThreadMessageW(s_threadId, kCmdTaskbarReady, s_session, 0);
+}
+
+void DesktopIcons_SaveLayoutOnExit() { s_saveLayoutOnExit = true; }
 
 void DesktopIcons_DisplayChanged() {
     std::lock_guard<std::mutex> guard(s_lock);
@@ -1378,11 +1531,13 @@ void DesktopIcons_LogWindows() {
 }
 
 void DesktopIcons_Finish(DWORD ms) {
-    if (!s_thread) return;
     {
         std::lock_guard<std::mutex> guard(s_lock);
+        const bool checkpoint = s_saveLayoutOnExit && !s_snapshot && g_settings.autoHideOnFullscreen;
+        if (!s_thread && (!checkpoint || !EnsureThread())) return;
         ++s_session;  // 还在排队、在等的摆放请求都作废
         if (s_snapshot) PostThreadMessageW(s_threadId, kCmdFinish, s_session, 0);
+        else if (checkpoint) PostThreadMessageW(s_threadId, kCmdSaveCheckpoint, s_session, 0);
         s_snapshot = false;
     }
     PostThreadMessageW(s_threadId, WM_QUIT, 0, 0);

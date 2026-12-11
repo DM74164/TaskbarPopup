@@ -272,6 +272,7 @@ void CALLBACK GlassCapture::Run(PTP_CALLBACK_INSTANCE, void* context) {
     Job& job = **request;
     Result& result = job.result;
     result.changed = Glass::Shoot(result.window, result.scale, result.style, result.shot, &job.previous, job.includeLayered);
+    result.capturedPixels = result.shot.raw.size();
     job.previous = {};
     if (!result.changed) result.shot = {};
     job.ready.store(true, std::memory_order_release);

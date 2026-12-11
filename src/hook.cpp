@@ -29,6 +29,7 @@ enum class State { Idle, Pending, Passthrough, Triggered };
 std::atomic<bool> s_enabled{true};
 std::atomic<int> s_thresholdMs{kDefaultLongPressMs};
 std::atomic<bool> s_taskbarHidden{false};  // 主线程：本程序藏着任务栏
+std::atomic<bool> s_watchPopupClicks{false};
 
 // 以下只在钩子线程里访问
 HHOOK s_hook = nullptr;
@@ -41,6 +42,7 @@ DWORD s_threadId = 0;
 
 // 快捷键：主线程交过来的放在 s_newBindings，钩子线程收到 kMsgBindings 后换上
 constexpr UINT kMsgBindings = WM_APP + 1;
+constexpr UINT kMsgMouseWatch = WM_APP + 2;
 constexpr DWORD kMaskVk = 0xE8;  // 没分配用途的键码，单独的 Alt / Shift 触发后补发它
 constexpr DWORD kTapMaxMs = 600;  // 单独的修饰键只设了单按时，按住超过这么久再松开就不算单按
 std::mutex s_bindLock;
@@ -394,25 +396,35 @@ bool HandleMouse(WPARAM msg, const MSLLHOOKSTRUCT& m) {
 }
 
 LRESULT CALLBACK MouseProc(int code, WPARAM wParam, LPARAM lParam) {
-    if (code == HC_ACTION && HandleMouse(wParam, *reinterpret_cast<MSLLHOOKSTRUCT*>(lParam))) return 1;
+    if (code == HC_ACTION) {
+        const auto& mouse = *reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        if (HandleMouse(wParam, mouse)) return 1;
+        if (s_watchPopupClicks && mouse.dwExtraInfo != kHookInputMarker &&
+            (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN || wParam == WM_XBUTTONDOWN))
+            PostMessageW(g_mainWnd, WM_APP_POPUP_CLICK, static_cast<WPARAM>(mouse.pt.x), mouse.pt.y);
+    }
     return CallNextHookEx(s_mouseHook, code, wParam, lParam);
 }
 
-// 换上主线程交过来的快捷键。有鼠标键、单独的修饰键（要看中间点没点鼠标）时才装鼠标钩子
+// 鼠标快捷键、单独的修饰键和迷你栏外侧点击共用同一个钩子。
+void UpdateMouseHook() {
+    const bool mouse = s_watchPopupClicks || std::any_of(s_bindings.begin(), s_bindings.end(),
+                                                        [](const KeyBinding& b) { return IsMouseVk(b.vk) || IsModifierVk(b.vk); });
+    if (mouse && !s_mouseHook) {
+        s_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, GetModuleHandleW(nullptr), 0);
+        if (!s_mouseHook) Log(L"鼠标钩子装不上（错误 %lu）", GetLastError());
+    } else if (!mouse && s_mouseHook) {
+        UnhookWindowsHookEx(s_mouseHook);
+        s_mouseHook = nullptr;
+    }
+}
+
 void TakeBindings() {
     {
         std::lock_guard<std::mutex> guard(s_bindLock);
         s_bindings = s_newBindings;
     }
-    bool mouse = std::any_of(s_bindings.begin(), s_bindings.end(),
-                             [](const KeyBinding& b) { return IsMouseVk(b.vk) || IsModifierVk(b.vk); });
-    if (mouse && !s_mouseHook) {
-        s_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseProc, GetModuleHandleW(nullptr), 0);
-        if (!s_mouseHook) Log(L"快捷键：鼠标钩子装不上（错误 %lu），鼠标键的快捷键用不了", GetLastError());
-    } else if (!mouse && s_mouseHook) {
-        UnhookWindowsHookEx(s_mouseHook);
-        s_mouseHook = nullptr;
-    }
+    UpdateMouseHook();
 }
 
 // 返回 true 表示吞掉这个按键事件
@@ -507,6 +519,7 @@ DWORD WINAPI HookThread(LPVOID param) {
 
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (!msg.hwnd && msg.message == kMsgBindings) TakeBindings();
+        else if (!msg.hwnd && msg.message == kMsgMouseWatch) UpdateMouseHook();
         else DispatchMessageW(&msg);
     }
 
@@ -558,6 +571,11 @@ void Hook_Configure(bool enabled, int thresholdMs) {
 }
 
 void Hook_SetTaskbarHidden(bool hidden) { s_taskbarHidden = hidden; }
+
+void Hook_WatchPopupClicks(bool enabled) {
+    if (s_watchPopupClicks.exchange(enabled) != enabled && s_thread)
+        PostThreadMessageW(s_threadId, kMsgMouseWatch, 0, 0);
+}
 
 void SendWinTap(DWORD vk) {
     INPUT in[2] = {KeyInput(vk, 0, false, true), KeyInput(vk, 0, true, true)};

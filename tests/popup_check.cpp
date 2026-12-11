@@ -1,12 +1,16 @@
 #include "checks.h"
 #include "../src/common.h"
 
+#include <utility>
+
 namespace {
 
 const HWND kStart = reinterpret_cast<HWND>(0x3011);
+const HWND kEdgeForeground = reinterpret_cast<HWND>(0x3012);
 const HMONITOR kPrimary = reinterpret_cast<HMONITOR>(0x3021);
 const HMONITOR kSecondary = reinterpret_cast<HMONITOR>(0x3022);
 HMONITOR startMonitor = kPrimary;
+HMONITOR fixtureForegroundMonitor = kSecondary;
 HMONITOR hiddenMonitor = kPrimary;
 bool taskbarVisible = false;
 std::vector<DWORD> taps;
@@ -22,10 +26,23 @@ bool captureIncludesPanel = false, ordinaryIncludesPanel = false;
 bool taskbarLight = false;
 float monitorScale = 1.0f;
 HWND fixtureForeground = nullptr, queriedIme = nullptr, toggledIme = nullptr;
+HWND fixtureFocus = nullptr, fixtureFullscreen = nullptr;
+int showCommand = SW_HIDE;
+std::optional<POINT> fixtureCursorPos;
+bool popupClickFixture = false, watchingPopupClicks = false;
+HWND popupClickTarget = nullptr, thumbnailOwner = nullptr;
+RECT thumbnailBounds{};
 bool fixtureNative = false;
+bool statusFixture = false;
+int imeReads = 0, volumeReads = 0, batteryReads = 0, mediaQueries = 0, postedFrames = 0;
+float fixtureVolume = 0.5f;
+app::MediaInfo fixtureMedia;
 bool FixtureDesktopShot(const RECT& rect, std::vector<DWORD>& pixels, bool includeLayered);
 
-HMONITOR WINAPI MonitorOfStart(HWND hwnd, DWORD) { return hwnd == kStart ? startMonitor : nullptr; }
+HMONITOR WINAPI MonitorOfStart(HWND hwnd, DWORD) {
+    if (hwnd == kEdgeForeground) return fixtureForegroundMonitor;
+    return hwnd == kStart ? startMonitor : nullptr;
+}
 BOOL WINAPI FixtureMonitorInfo(HMONITOR monitor, LPMONITORINFO info) {
     if (monitor != kPrimary) return ::GetMonitorInfoW(monitor, info);
     info->rcMonitor = {0, 0, 1200, 800};
@@ -34,6 +51,15 @@ BOOL WINAPI FixtureMonitorInfo(HMONITOR monitor, LPMONITORINFO info) {
 }
 float FixtureMonitorScale(HMONITOR monitor) { return monitor == kPrimary ? monitorScale : app::MonitorScale(monitor); }
 HWND WINAPI ForegroundForPopup() { return fixtureForeground; }
+HWND WINAPI FocusForPopup(HWND hwnd) { return std::exchange(fixtureFocus, hwnd); }
+BOOL WINAPI VisibleForPopup(HWND hwnd) { return hwnd == kEdgeForeground || ::IsWindowVisible(hwnd); }
+BOOL WINAPI ReadPopupCursor(LPPOINT point) {
+    if (!fixtureCursorPos) return ::GetCursorPos(point);
+    *point = *fixtureCursorPos;
+    return TRUE;
+}
+HWND WINAPI PopupWindowAtPoint(POINT point) { return popupClickFixture ? popupClickTarget : ::WindowFromPoint(point); }
+HWND WINAPI PopupWindowRoot(HWND hwnd, UINT flags) { return popupClickFixture ? hwnd : ::GetAncestor(hwnd, flags); }
 int WINAPI TwoMonitors(int metric) { return metric == SM_CMONITORS ? 2 : GetSystemMetrics(metric); }
 UINT_PTR WINAPI FakeTimer(HWND, UINT_PTR id, UINT interval, TIMERPROC) {
     lastTimerMs = interval;
@@ -54,8 +80,14 @@ BOOL WINAPI FixtureReleaseCapture() {
 LONG WINAPI FixtureMessageTime() { return eventTime; }
 SHORT WINAPI FixtureKeyState(int key) { return key == VK_CONTROL && ctrlPressed ? -32768 : 0; }
 HCURSOR WINAPI FixtureCursor(HCURSOR cursor) { return cursor; }
-BOOL WINAPI FixtureShowWindow(HWND, int) { return TRUE; }
-BOOL WINAPI FixturePostMessage(HWND, UINT, WPARAM, LPARAM) { return TRUE; }
+BOOL WINAPI FixtureShowWindow(HWND, int command) {
+    showCommand = command;
+    return TRUE;
+}
+BOOL WINAPI FixturePostMessage(HWND, UINT message, WPARAM, LPARAM) {
+    if (message == WM_APP + 20) ++postedFrames;
+    return TRUE;
+}
 bool FixtureTheme(int theme, bool taskbar) {
     return theme == app::kThemeLight || (theme == app::kThemeSystem && taskbar && taskbarLight);
 }
@@ -83,6 +115,13 @@ namespace app {
 bool TaskbarHidden() { return hiddenMonitor != nullptr; }
 bool TaskbarHiddenOn(HMONITOR monitor) { return monitor == hiddenMonitor; }
 bool VisibleTaskbarOn(HMONITOR monitor) { return monitor == hiddenMonitor && taskbarVisible; }
+void RecordPopupClickWatch(bool enabled) { watchingPopupClicks = enabled; }
+bool PopupThumbAtPoint(HWND hwnd, POINT point) {
+    if (popupClickFixture) return hwnd == thumbnailOwner && PtInRect(&thumbnailBounds, point);
+    return Thumb_ContainsPoint(hwnd, point);
+}
+void ActivatePopupForCheck(HWND hwnd) { fixtureForeground = hwnd; }
+bool FullscreenForPopup(HWND hwnd) { return hwnd && (hwnd == fixtureFullscreen || IsFullscreenApp(hwnd)); }
 void KeepTaskbarHidden() {}
 void RecordWinTap(DWORD vk) { taps.push_back(vk); }
 void RecordTrayClick(const TrayApp& app, bool right, TrayMenuAnchor) { trayClicks.emplace_back(app.iconId.hWnd, right); }
@@ -94,8 +133,26 @@ bool BeginDragImage(HWND, POINT, int, std::shared_ptr<Gdiplus::Bitmap>) {
 }
 void MoveDragImage(POINT) {}
 ImeInfo ReadPanelIme(HWND target) {
+    ++imeReads;
     queriedIme = target;
     return {fixtureNative ? L"中" : L"英", L"测试", true};
+}
+bool ReadPanelVolume(float& level, bool& muted) {
+    if (!statusFixture) return Volume_Get(level, muted);
+    ++volumeReads;
+    level = fixtureVolume;
+    muted = false;
+    return true;
+}
+BatteryInfo ReadPanelBattery() {
+    if (!statusFixture) return Battery_Get();
+    ++batteryReads;
+    return {true, 78, false, false, 1800};
+}
+MediaInfo ReadPanelMedia() { return statusFixture ? fixtureMedia : Media_Get(); }
+void QueryPanelMedia() {
+    if (statusFixture) ++mediaQueries;
+    else Media_Query();
 }
 bool TogglePanelIme(HWND target) {
     toggledIme = target;
@@ -112,6 +169,15 @@ void EndDragImage(bool dissolve) {
 #define GetMonitorInfoW FixtureMonitorInfo
 #define MonitorScale FixtureMonitorScale
 #define GetForegroundWindow ForegroundForPopup
+#define SetFocus FocusForPopup
+#define IsWindowVisible VisibleForPopup
+#define GetCursorPos ReadPopupCursor
+#define WindowFromPoint PopupWindowAtPoint
+#define GetAncestor PopupWindowRoot
+#define Hook_WatchPopupClicks RecordPopupClickWatch
+#define Thumb_ContainsPoint PopupThumbAtPoint
+#define ForceForeground ActivatePopupForCheck
+#define IsFullscreenApp FullscreenForPopup
 #define GetSystemMetrics TwoMonitors
 #define SetTimer FakeTimer
 #define KillTimer CancelTimer
@@ -137,11 +203,19 @@ void EndDragImage(bool dissolve) {
 #define CaptureScreen FixtureDesktopShot
 #define Ime_Get ReadPanelIme
 #define Ime_Toggle TogglePanelIme
+#define Volume_Get ReadPanelVolume
+#define Battery_Get ReadPanelBattery
+#define Media_Get ReadPanelMedia
+#define Media_Query QueryPanelMedia
 #define ThemeIsLight FixtureTheme
 #define GetLocaleInfoEx FixtureLocaleInfo
 #define GetTimeFormatEx FixtureTimeFormat
 #define GetDateFormatEx FixtureDateFormat
 #include "../src/popup.cpp"
+#undef Media_Query
+#undef Media_Get
+#undef Battery_Get
+#undef Volume_Get
 #undef GetDateFormatEx
 #undef GetTimeFormatEx
 #undef ThemeIsLight
@@ -171,6 +245,15 @@ void EndDragImage(bool dissolve) {
 #undef KillTimer
 #undef SetTimer
 #undef GetSystemMetrics
+#undef IsFullscreenApp
+#undef ForceForeground
+#undef Thumb_ContainsPoint
+#undef Hook_WatchPopupClicks
+#undef GetAncestor
+#undef WindowFromPoint
+#undef GetCursorPos
+#undef IsWindowVisible
+#undef SetFocus
 #undef GetForegroundWindow
 #undef MonitorScale
 #undef GetMonitorInfoW
@@ -191,6 +274,51 @@ bool FixtureDesktopShot(const RECT& rect, std::vector<DWORD>& pixels, bool inclu
 }
 
 }  // namespace
+
+void CheckPanelStatusPolling(Checks& checks) {
+    using namespace app;
+    statusFixture = true;
+    InitPanelStates();
+    for (int panel : kPanelSlots) {
+        InPanel in(panel);
+        s_hwnd = s_panelHwnd[panel] = reinterpret_cast<HWND>(0x4530 + static_cast<INT_PTR>(panel));
+        s_open = s_showIme = s_showBattery = s_showMedia = s_hasVolume = s_sliderOn[0] = true;
+        s_layerValid = true;
+        s_volume = fixtureVolume;
+        s_ime = {L"英", L"测试", true};
+        s_battery = {true, 78, false, false, 1800};
+        s_L.clockW = 48;
+        SYSTEMTIME now{};
+        s_clockPainted = ClockText(now);
+    }
+    fixtureForeground = s_statusTimerWindow = s_hwnd;
+    auto tick = [&] { PanelProc(s_hwnd, WM_TIMER, kTimerClock, 0); };
+    tick();
+    checks.Expect(imeReads == 1 && volumeReads == 1 && batteryReads == 1 && mediaQueries == 1,
+                  "one status tick shares the same system reads across three visible bars");
+    checks.Expect(postedFrames == 0 && s_layerValid && s_panels[1].v_s_layerValid && s_panels[2].v_s_layerValid,
+                  "unchanged system values and clock text leave the content layers valid");
+    PanelProc(s_hwnd, WM_APP_MEDIA, 0, 0);
+    checks.Expect(s_layerValid && postedFrames == 0, "an unchanged media response cannot redraw a static bar");
+
+    fixtureVolume = 0.62f;
+    s_panels[1].v_s_drag = kVolumeTrack;
+    tick();
+    checks.Expect(postedFrames == 2 && s_volume == fixtureVolume && s_panels[2].v_s_volume == fixtureVolume &&
+                      s_panels[1].v_s_layerValid && s_panels[1].v_s_volume == 0.5f,
+                  "external volume changes refresh the other bars without interrupting a slider drag");
+    s_panels[1].v_s_clockPainted = L"old time";
+    tick();
+    checks.Expect(postedFrames == 3 && !s_panels[1].v_s_layerValid,
+                  "a visible clock whose text changed schedules its own redraw");
+
+    s_open = false;
+    StopStatusTimerIfIdle();
+    checks.Expect(s_statusTimerWindow != nullptr, "the timer survives closing its host while other bars are open");
+    s_panels[1].v_s_open = s_panels[2].v_s_open = false;
+    StopStatusTimerIfIdle();
+    checks.Expect(s_statusTimerWindow == nullptr, "the last closed bar releases the shared timer");
+}
 
 void CheckPanelHostSettings(Checks& checks) {
     using namespace app;
@@ -281,6 +409,136 @@ void CheckPanelIme(Checks& checks) {
     fixtureForeground = nullptr;
 }
 
+void CheckEdgeFilter(Checks& checks) {
+    using namespace app;
+    InitPanelStates();
+    g_settings = ThreeBarDefaults();
+    g_settings.popupEdge = kEdgeAll;
+    s_hwnd = s_panelHwnd[0] = reinterpret_cast<HWND>(0x4513);
+    s_monitor = kPrimary;
+    s_multiBar = true;
+    s_placed = kEdgeAll;
+    s_edge = kEdgeBottom;
+    s_bounds = {0, 0, 1200, 800};
+    s_look = LookFromSettings();
+    Tile editor, calculator;
+    editor.title = editor.search = L"中文编辑器";
+    calculator.title = calculator.search = L"计算器";
+    s_allItems = s_items = {editor, calculator};
+    FitTiles();
+    UpdatePlacement();
+
+    auto showOnEdge = [&] {
+        s_open = true;
+        s_anim = Anim::Showing;
+        fixtureFocus = nullptr;
+        fixtureForeground = s_prevForeground = kEdgeForeground;
+        ShowPanelWindow(false, true);
+    };
+    showOnEdge();
+    checks.Expect(showCommand == SW_SHOW && fixtureForeground == s_hwnd && fixtureFocus == s_hwnd,
+                  "a bar with a window list accepts keyboard input from edge reveal");
+    PanelProc(s_hwnd, WM_ACTIVATE, WA_ACTIVE, reinterpret_cast<LPARAM>(kEdgeForeground));
+    checks.Expect(s_hoverOpen, "giving focus alone keeps mouse-away dismissal armed");
+    PanelProc(s_hwnd, WM_CHAR, L'中', 0);
+    checks.Expect(s_filter == L"中" && s_items.size() == 1 && s_items.front().title == editor.title && !s_hoverOpen,
+                  "committed search text filters immediately and keeps the bar open");
+
+    showOnEdge();
+    fixtureCursorPos = POINT{0, 799};
+    s_hoverAwayAt = GetTickCount() - kHoverLeaveMs;
+    WatchHoverLeave();
+    checks.Expect(s_open && s_hoverAwayAt == 0, "resting on the triggering edge keeps the bar ready for typing");
+    fixtureCursorPos = POINT{0, 300};
+    s_hoverAwayAt = GetTickCount() - kHoverLeaveMs;
+    WatchHoverLeave();
+    checks.Expect(!s_open && s_hideAlone && fixtureForeground == kEdgeForeground,
+                  "leaving an unused edge bar closes only that bar and returns focus");
+    fixtureCursorPos.reset();
+
+    s_edge = kEdgeLeft;
+    showOnEdge();
+    checks.Expect(showCommand == SW_SHOWNOACTIVATE && fixtureForeground == kEdgeForeground && !fixtureFocus,
+                  "the tray-only side bar stays passive on edge reveal");
+    PanelProc(s_hwnd, WM_ACTIVATE, WA_CLICKACTIVE, reinterpret_cast<LPARAM>(kEdgeForeground));
+    checks.Expect(!s_hoverOpen && fixtureFocus == s_hwnd, "clicking an edge bar keeps it open and takes focus");
+
+    s_edge = kEdgeBottom;
+    fixtureFullscreen = kEdgeForeground;
+    showOnEdge();
+    checks.Expect(showCommand == SW_SHOWNOACTIVATE && fixtureForeground == kEdgeForeground && !fixtureFocus,
+                  "edge reveal cannot take focus from a fullscreen app");
+    checks.Expect(PanelProc(s_hwnd, WM_MOUSEACTIVATE, 0, MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN)) == MA_NOACTIVATE,
+                  "a click on the secondary panel is delivered without deactivating the fullscreen window");
+    PanelProc(s_hwnd, WM_TIMER, kTimerRefocus, 0);
+    checks.Expect(!s_open && fixtureForeground == kEdgeForeground, "a delayed focus retry yields to the fullscreen window");
+    fixtureFullscreen = nullptr;
+}
+
+void CheckPopupDismiss(Checks& checks) {
+    using namespace app;
+    popupClickFixture = true;
+    g_settings = ThreeBarDefaults();
+    InitPanelStates();
+    const auto shown = GetTickCount64();
+    for (int panel : kPanelSlots) {
+        InPanel in(panel);
+        s_hwnd = s_panelHwnd[panel] = reinterpret_cast<HWND>(0x4550 + static_cast<INT_PTR>(panel));
+        s_open = true;
+        s_anim = Anim::Showing;
+        s_shownTick = shown;
+    }
+    UpdatePopupClickWatch();
+    checks.Expect(watchingPopupClicks, "visible interactive bars enable the mouse observer");
+    const DWORD clickTime = static_cast<DWORD>(shown);
+    const POINT screen{-500, 100};
+    auto allOpen = [&] { return s_open && s_panels[1].v_s_open && s_panels[2].v_s_open; };
+    fixtureForeground = popupClickTarget = kEdgeForeground;
+    Popup_OnMouseDown(screen, clickTime - 50);
+    checks.Expect(allOpen(), "a queued click from before opening cannot close newly opened bars");
+
+    PanelProc(s_hwnd, WM_ACTIVATE, WA_INACTIVE, reinterpret_cast<LPARAM>(s_panelHwnd[2]));
+    checks.Expect(allOpen(), "foreground transfer within the open group preserves all three panels");
+    popupClickTarget = s_panelHwnd[2];
+    Popup_OnMouseDown(screen, clickTime);
+    checks.Expect(allOpen(), "clicks on a companion bar do not dismiss the group");
+    popupClickTarget = kEdgeForeground;
+    thumbnailOwner = s_panelHwnd[1];
+    thumbnailBounds = {-520, 90, -480, 110};
+    Popup_OnMouseDown(screen, clickTime);
+    checks.Expect(allOpen(), "window thumbnail clicks remain usable outside the panel");
+    thumbnailOwner = nullptr;
+    s_panels[1].v_s_menuOpen = true;
+    Popup_OnMouseDown(screen, clickTime);
+    checks.Expect(allOpen(), "the menu keeps its click handling while it is open");
+    s_panels[1].v_s_menuOpen = false;
+    s_trayMode = true;
+    PanelProc(s_hwnd, WM_ACTIVATE, WA_INACTIVE, reinterpret_cast<LPARAM>(kEdgeForeground));
+    checks.Expect(allOpen() && s_trayMode, "the tray menu may take foreground while the group remains open");
+    PanelProc(s_hwnd, WM_ACTIVATE, WA_CLICKACTIVE, reinterpret_cast<LPARAM>(kEdgeForeground));
+    checks.Expect(allOpen() && !s_trayMode && fixtureFocus == s_hwnd, "clicking back into the panel ends the tray menu handoff");
+
+    Popup_OnMouseDown(screen, clickTime);
+    checks.Expect(!s_open && !s_panels[1].v_s_open && !s_panels[2].v_s_open && !watchingPopupClicks,
+                  "a click outside closes all bars even when the foreground stays in another app");
+
+    s_open = true;
+    s_anim = Anim::Showing;
+    s_look = LookFromSettings();
+    s_bounds = {0, 0, 1200, 800};
+    FitTiles();
+    UpdatePlacement();
+    const LPARAM padding = MAKELPARAM(static_cast<int>(s_L.panelX + 1), static_cast<int>(s_L.panelY + 1));
+    PanelProc(s_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, padding);
+    PanelProc(s_hwnd, WM_LBUTTONUP, 0, padding);
+    checks.Expect(!s_open, "clicking unused panel padding dismisses it without an activation change");
+
+    s_open = s_preview = true;
+    UpdatePopupClickWatch();
+    Popup_OnMouseDown(screen, clickTime);
+    checks.Expect(s_open && !watchingPopupClicks, "the settings preview is independent of outside-click dismissal");
+}
+
 void CheckGlassLive(Checks& checks) {
     using namespace app;
     InitPanelStates();
@@ -330,6 +588,37 @@ void CheckGlassLive(Checks& checks) {
     checks.Expect(SamplePanelCapture(area, frame).ContainsPanelContent(),
                   "a later padded capture on a negative-origin screen can identify the mini bar's own controls");
     s_bits = nullptr;
+
+    s_width = 454;
+    s_height = 758;
+    s_L.panelX = 24;
+    s_L.panelY = 24;
+    s_L.panelW = 124;
+    s_L.panelH = 710;
+    const RECT shot = LiveWindow();
+    const RECT expected{s_pos.x + 24, s_pos.y + 24, s_pos.x + 148, s_pos.y + 734};
+    checks.Expect(EqualRect(&shot, &expected),
+                  "live capture on a negative-origin monitor covers the glass and skips the side title canvas");
+}
+
+void CheckDiagnosticSummary(Checks& checks) {
+    using namespace app;
+    DiagnosticPopupState(false);
+    DiagnosticNote(L"已经过期的事件");
+    for (int i = 0; i < 64; ++i) DiagnosticNote(L"新事件");
+    DiagnosticNote(L"碰边呼出");
+    DiagnosticNote(L"点击迷你栏外侧，收起");
+    s_metrics = {NowMs() - 2000, 24, 2000, 327680, 8, kEdgeLeft};
+    const auto summary = DiagnosticSummary();
+    checks.Expect(summary.find(L"TaskbarPopup v") != std::wstring::npos && summary.find(L"Windows 内部版本") != std::wstring::npos &&
+                      summary.find(L"迷你栏收起时 CPU") != std::wstring::npos,
+                  "the diagnostic summary includes version and CPU measurement context");
+    checks.Expect(summary.find(L"碰边呼出") != std::wstring::npos && summary.find(L"点击迷你栏外侧，收起") != std::wstring::npos &&
+                      summary.find(L"已经过期的事件") == std::wstring::npos,
+                  "the summary retains the most recent interactions within a fixed limit");
+    checks.Expect(summary.find(L"左栏最近一次打开，首帧 24.0 毫秒，后台截图 8 次") != std::wstring::npos &&
+                      summary.find(L"4.0 次/秒，平均 40960 像素/次") != std::wstring::npos,
+                  "opening and background capture measurements are reported with units");
 }
 
 void SetTrayFixture(std::vector<app::TrayApp> apps);

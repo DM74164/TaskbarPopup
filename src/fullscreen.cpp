@@ -1427,7 +1427,7 @@ void Fullscreen_OnTaskbarCreated() {
     s_offFailedAt = 0;  // 刚才是因为它没在运行才关不掉的，现在马上再试
     if (!s_ownAutoHide) {
         UndoSavedAutoHide();
-        DesktopIcons_RecoverLayout();
+        DesktopIcons_TaskbarReady();
     }
     if (s_ownAutoHide && !s_targetMonitor) RequestAutoHideOff(nullptr);  // 功能关着时没有定时器重试
     Evaluate(true);

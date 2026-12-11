@@ -213,18 +213,22 @@ bool Hotkeys_Failed(int id) { return id >= 0 && id < kHotkeyCount && s_failed[id
 void Hotkeys_Run(int id, HWND target) {
     if (id == kHotkeyPopup) {
         Log(L"按了弹出迷你任务栏的快捷键");
+        DiagnosticNote(L"迷你栏快捷键");
         Popup_Toggle();
     } else if (id == kHotkeyPin) {
         FloatWindows_TogglePin(target);
     } else if (id == kHotkeyMove) {
         MoveToNextScreen(target);
     } else if (id == kHotkeyNextScreen) {
+        DiagnosticNote(L"切换屏幕呼出快捷键");
         Popup_NextScreen();
     } else if (id == kHotkeySettings) {
         SettingsDialog_Show();
     } else if (id == kHotkeySide) {
+        DiagnosticNote(L"侧栏快捷键");
         Popup_ToggleSide();
     } else if (id == kHotkeyBottom || id == kHotkeyLeft || id == kHotkeyRight) {
+        DiagnosticNote(id == kHotkeyBottom ? L"底栏快捷键" : id == kHotkeyLeft ? L"左栏快捷键" : L"右栏快捷键");
         Popup_ToggleEdge(id == kHotkeyBottom ? kEdgeBottom : id == kHotkeyLeft ? kEdgeLeft : kEdgeRight);
     }
 }
