@@ -336,7 +336,9 @@ void DesktopIcons_AbandonUpdates();       // 马上要关自动隐藏：还没�
 void DesktopIcons_Cover();             // 主线程，要回到桌面了（要关自动隐藏）：图标还藏着的话把桌面的照片重新垫好
 void DesktopIcons_Recover();           // 上次藏起的桌面图标没显示回来（被强行结束）：现在显示
 void DesktopIcons_RecoverLayoutAtStartup();  // 程序启动时从本机记录恢复桌面图标布局
-void DesktopIcons_TaskbarReady();       // 资源管理器就绪，给已经在等待的布局恢复留出时间
+void DesktopIcons_TaskbarReady();       // 资源管理器就绪，检查本次运行中已核对的布局
+void DesktopIcons_ConfigureRestartRecovery(bool enabled);
+void DesktopIcons_ObserveIdle(HWND desktop);  // 没开自动隐藏时，观察桌面使用并低频核对布局
 void DesktopIcons_SaveLayoutOnExit();  // 程序退出或 Windows 关机时保存已稳定的桌面图标布局
 void DesktopIcons_DisplayChanged();    // 主线程，显示配置变化时撤掉照片并显示桌面图标
 // 一直隐藏任务栏时自动隐藏一直开着、桌面一直要用，不藏图标（位置照样记、照样摆回去）；藏着的马上显示

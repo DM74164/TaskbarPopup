@@ -1237,7 +1237,9 @@ void EvaluateNow(bool enforce) {
     // 挪过的按新位置记，免得关掉自动隐藏以后拿旧位置把用户摆好的图标挪回去。
     // 要关自动隐藏时 RequestAutoHideOff 会先读完；不稳定的时候（正在开、正在关）读到的不算数
     bool steady = AutoHideSteady();
-    if (steady && fg && InList(GetClassNameStr(fg), kDesktopClasses)) {
+    const bool desktop = fg && (steady || g_settings.autoHideOnFullscreen) && InList(GetClassNameStr(fg), kDesktopClasses);
+    if (g_settings.autoHideOnFullscreen && !s_ownAutoHide) DesktopIcons_ObserveIdle(desktop ? fg : nullptr);
+    if (steady && desktop) {
         if (!s_desktopMarked && DesktopIcons_Mark()) {
             s_desktopMarked = true;
             s_markedAt = GetTickCount();
@@ -1435,6 +1437,7 @@ void Fullscreen_OnTaskbarCreated() {
 
 void Fullscreen_SetEnabled(bool enabled) {
     s_enabled = enabled;
+    DesktopIcons_ConfigureRestartRecovery(enabled && g_settings.autoHideOnFullscreen);
     DesktopIcons_KeepShown(enabled && g_settings.alwaysHideTaskbar);
     if (enabled) {
         if (!s_foregroundHook)

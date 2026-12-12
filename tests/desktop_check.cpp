@@ -75,6 +75,7 @@ HRESULT WINAPI DesktopOpenShell(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*) {
 
 std::wstring DesktopSettingsDir() { return settingsDirectory; }
 std::wstring DesktopSettingsFile() { return settingsDirectory + L"\\settings.ini"; }
+bool DesktopRestoreAutoHide() { return false; }
 
 void RecordDesktopHidden(bool hidden) {
     if (!hidden) operations.push_back(Operation::ClearRecoveryFlag);
@@ -99,7 +100,9 @@ void RecordDesktopHidden(bool hidden) {
 #define CoCreateInstance DesktopOpenShell
 #define SettingsDir DesktopSettingsDir
 #define SettingsFile DesktopSettingsFile
+#define GetRestoreAutoHideFlag DesktopRestoreAutoHide
 #include "../src/desktop_icons.cpp"
+#undef GetRestoreAutoHideFlag
 #undef SettingsFile
 #undef SettingsDir
 #undef CoCreateInstance
@@ -123,6 +126,7 @@ void CheckDesktopRestore(Checks& checks) {
     wchar_t directory[MAX_PATH]{}, fixture[MAX_PATH]{};
     const DWORD dirLength = GetTempPathW(ARRAYSIZE(directory), directory);
     s_session = 5;
+    DesktopIcons_ConfigureRestartRecovery(true);
     if (dirLength && dirLength < ARRAYSIZE(directory) && GetTempFileNameW(directory, L"tbp", 0, fixture) &&
         DeleteFileW(fixture) && CreateDirectoryW(fixture, nullptr)) {
         settingsDirectory = fixture;
@@ -154,7 +158,9 @@ void CheckDesktopRestore(Checks& checks) {
                       "only a new Explorer can replay a confirmed checkpoint");
 
         ExtendLayoutRecovery(s_session, 10000);
-        checks.Expect(!s_startupRecovery.timer, "an Explorer restart during use does not start a checkpoint restore");
+        checks.Expect(!s_startupRecovery.timer, "a taskbar notification alone does not start a checkpoint restore");
+        RecoverAfterExplorerRestart(s_session, newExplorer, GetTickCount64());
+        checks.Expect(!s_startupRecovery.timer, "a confirmed record on disk alone cannot restore desktop icons during use");
         desktopQueries = 0;
         Save(s_session);
         checks.Expect(desktopQueries == 1, "entering fullscreen opens the desktop only to capture the current layout");
@@ -173,6 +179,57 @@ void CheckDesktopRestore(Checks& checks) {
                       "recovery limited to an interrupted transition skips a confirmed checkpoint");
         checks.Expect(!RecoverLayout(s_session, true, false) && desktopQueries == 1,
                       "startup may still try the confirmed layout once Explorer is ready");
+
+        const std::wstring shellIcon = L"::{ShellIcon}";
+        const std::vector<IconPos> complete = {{nullptr, {-220, 140}, name}, {nullptr, {560, 230}, shellIcon}};
+        RememberVerifiedLayout(key, recorded, previousExplorer);
+        checks.Expect(s_verifiedLayout.record.positions.empty(), "ambiguous desktop captures cannot become restart backups");
+        RememberVerifiedLayout(key, complete, previousExplorer);
+        const ULONGLONG checked = s_verifiedLayout.checked;
+        RecoverAfterExplorerRestart(s_session, previousExplorer, checked);
+        checks.Expect(!s_startupRecovery.timer, "the same Explorer can recreate its taskbar without restoring icons");
+        ForgetLayoutWhileOnDesktop(newExplorer);
+        checks.Expect(s_verifiedLayout.record.explorer == previousExplorer,
+                      "Explorer taking foreground as it restarts preserves the prior layout");
+        RecoverAfterExplorerRestart(s_session, newExplorer, checked + 6 * 60000);
+        checks.Expect(!s_startupRecovery.timer, "an old in-memory layout cannot override a new desktop");
+        RecoverAfterExplorerRestart(s_session, newExplorer, checked + 150000);
+        checks.Expect(s_startupRecovery.timer && s_startupRecovery.replacementExplorer == newExplorer &&
+                          s_startupRecovery.restartLayout.record.explorer == previousExplorer &&
+                          s_startupRecovery.restartLayout.record.positions.size() == 2,
+                      "a fresh capture starts recovery for the specific replacement Explorer");
+        const RecoveryRecord& backup = s_startupRecovery.restartLayout.record;
+        checks.Expect(HasSameIcons(backup, {{name, 1}, {shellIcon, 1}}) &&
+                          !HasSameIcons(backup, {{name, 2}, {shellIcon, 1}}) &&
+                          !HasSameIcons(backup, {{name, 1}, {L"new shortcut", 1}}),
+                      "runtime recovery requires an exact, unambiguous match for the complete list");
+        desktopQueries = 0;
+        PollStartupRecovery(s_startupRecovery.started + kExplorerSettleMs - 1);
+        checks.Expect(desktopQueries == 0, "the replacement Explorer has time to load its desktop");
+        PollStartupRecovery(s_startupRecovery.started + kExplorerSettleMs);
+        checks.Expect(desktopQueries == 1 && s_startupRecovery.timer,
+                      "runtime recovery retries if the desktop is unavailable after the settling period");
+        const DWORD readyAt = s_startupRecovery.started;
+        const ULONGLONG secondExplorer = newExplorer + 10000000;
+        const ULONGLONG secondReadyAt = GetTickCount64() + kExplorerSettleMs;
+        HandleTaskbarReady(s_session - 1, true, secondExplorer, secondReadyAt);
+        HandleTaskbarReady(s_session, true, newExplorer, secondReadyAt);
+        checks.Expect(s_startupRecovery.replacementExplorer == newExplorer && s_startupRecovery.started == readyAt,
+                      "stale notifications and taskbar recreation do not reset restart recovery");
+        HandleTaskbarReady(s_session, true, secondExplorer, secondReadyAt);
+        checks.Expect(s_startupRecovery.replacementExplorer == secondExplorer &&
+                          s_startupRecovery.started == static_cast<DWORD>(secondReadyAt) && backup.explorer == previousExplorer,
+                      "a second Explorer restart keeps the original layout and restarts the settling period");
+        const int queriesBeforeDisable = desktopQueries;
+        DesktopIcons_ConfigureRestartRecovery(false);
+        PollStartupRecovery(s_startupRecovery.started + kExplorerSettleMs);
+        checks.Expect(!s_startupRecovery.timer && desktopQueries == queriesBeforeDisable,
+                      "disabling automatic fullscreen recovery cancels an in-flight desktop restore");
+        DesktopIcons_ConfigureRestartRecovery(true);
+        RememberVerifiedLayout(key, complete, previousExplorer);
+        ForgetLayoutWhileOnDesktop(previousExplorer);
+        RecoverAfterExplorerRestart(s_session, newExplorer, GetTickCount64());
+        checks.Expect(!s_startupRecovery.timer, "desktop use invalidates the last capture until positions are verified again");
 
         checks.Expect(WriteRecovery(journal, key, recorded) && ReadRecovery(journal, restored) &&
                           !CheckpointIsCurrent(restored, previousExplorer),

@@ -15,6 +15,7 @@
 //     找不到时只在左键操作中尝试启动程序（多数托盘程序会把开着的窗口调出来）。
 #include "common.h"
 
+#include <oleacc.h>
 #include <tlhelp32.h>
 #include <uiautomation.h>
 
@@ -61,7 +62,8 @@ std::wstring Lower(std::wstring s) {
 
 std::mutex s_lock;
 std::vector<TrayApp> s_apps;       // 最近一次读到的（s_lock 保护）
-std::atomic<bool> s_loading{false};
+bool s_loading = false;          // 由 s_lock 保护
+bool s_refreshQueued = false;
 // 解好的图标：快照没变就接着用，不用每次都解 PNG（只在读的线程里用，同一时间只有一个在读）
 struct CachedIcon {
     std::vector<BYTE> png;
@@ -420,40 +422,88 @@ struct TrayButtonData {
     HICON icon;
 };
 
+// 仅由快照线程访问。工具栏超时时，接收线程仍可能写入借来的内存。
+HANDLE s_pendingToolbarRead = nullptr;
+
+std::wstring ToolbarButtonName(IAccessible* toolbar, LONG childId) {
+    if (!toolbar) return {};
+    VARIANT child{};
+    child.vt = VT_I4;
+    child.lVal = childId;
+    BSTR name = nullptr;
+    std::wstring result;
+    if (SUCCEEDED(toolbar->get_accName(child, &name)) && name)
+        result.assign(name, std::min(SysStringLen(name), 511u));
+    SysFreeString(name);
+    return FirstLine(result);
+}
+
 // Win10：“隐藏的图标”是 NotifyIconOverflowWindow 里的工具栏（没展开时也在），按钮信息在资源管理器的内存里。
-// 在资源管理器那边借一小块内存，让工具栏把按钮、提示文字写进去，再读回来（只读，不往它那边写东西）。
+// 工具栏只往借来的内存中写固定长的按钮信息，名称由辅助功能接口提供。
 // 图标句柄各个进程通用，直接拿来画。找不到工具栏、读不了返回 false
 bool LoadFromToolbar(std::vector<TrayApp>& apps) {
 #ifndef _WIN64
     BOOL wow64 = FALSE;
     if (IsWow64Process(GetCurrentProcess(), &wow64) && wow64) return false;  // 32 位的本程序读不了 64 位资源管理器的内存
 #endif
+    if (s_pendingToolbarRead) {
+        if (WaitForSingleObject(s_pendingToolbarRead, 0) != WAIT_OBJECT_0) return false;
+        CloseHandle(s_pendingToolbarRead);
+        s_pendingToolbarRead = nullptr;
+    }
     HWND overflow = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
     HWND toolbar = overflow ? FindWindowExW(overflow, nullptr, L"ToolbarWindow32", nullptr) : nullptr;
-    DWORD pid = 0;
-    if (!toolbar || !GetWindowThreadProcessId(toolbar, &pid) || !pid) return false;
-    HANDLE explorer = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ, FALSE, pid);
+    HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    DWORD pid = 0, taskbarPid = 0;
+    if (!toolbar || !taskbar || !GetWindowThreadProcessId(toolbar, &pid) ||
+        !GetWindowThreadProcessId(taskbar, &taskbarPid) || !pid || pid != taskbarPid) return false;
+    HANDLE explorer = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | SYNCHRONIZE, FALSE, pid);
     if (!explorer) {
         Log(L"托盘：打不开资源管理器进程（错误 %lu），读不到隐藏的图标", GetLastError());
         return false;
     }
     // 资源管理器卡住时别一直等
     auto ask = [&](UINT msg, WPARAM wParam, LPARAM lParam, DWORD_PTR& result) {
-        return SendMessageTimeoutW(toolbar, msg, wParam, lParam, SMTO_ABORTIFHUNG, 500, &result) != 0;
+        return SendMessageTimeoutW(toolbar, msg, wParam, lParam, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 500, &result) != 0;
     };
-    constexpr size_t kTextAt = 64;      // 借来的内存：前面放按钮，后面放提示文字
-    constexpr size_t kTextChars = 512;  // 提示文字最多 128 个字，足够了
-    BYTE* remote = static_cast<BYTE*>(VirtualAllocEx(explorer, nullptr, kTextAt + kTextChars * sizeof(wchar_t),
-                                                     MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    constexpr DWORD_PTR kMaxButtons = 4096;
     DWORD_PTR count = 0;
-    bool ok = remote && ask(TB_BUTTONCOUNT, 0, 0, count);
+    const bool counted = ask(TB_BUTTONCOUNT, 0, 0, count) && count <= kMaxButtons;
+    if (!counted || count == 0) {
+        CloseHandle(explorer);
+        return counted;
+    }
+    static const auto accessibleFromWindow = [] {
+        const HMODULE module = LoadLibraryExW(L"oleacc.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        return module ? reinterpret_cast<decltype(&AccessibleObjectFromWindow)>(
+                            GetProcAddress(module, "AccessibleObjectFromWindow")) : nullptr;
+    }();
+    Ref<IAccessible> accessible;
+    LONG accessibleCount = 0;
+    const bool haveNames = accessibleFromWindow &&
+                           SUCCEEDED(accessibleFromWindow(toolbar, OBJID_CLIENT, IID_PPV_ARGS(&accessible.p))) &&
+                           accessible.p && SUCCEEDED(accessible->get_accChildCount(&accessibleCount)) &&
+                           accessibleCount == static_cast<LONG>(count);
+
+    void* remote = VirtualAllocEx(explorer, nullptr, sizeof(TBBUTTON), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    bool ok = remote != nullptr;
     std::set<std::pair<UINT_PTR, UINT>> seen;
     for (DWORD_PTR i = 0; ok && i < count; ++i) {
         TBBUTTON button = {};
         TrayButtonData data = {};
         DWORD_PTR got = 0;
-        if (!ask(TB_GETBUTTON, i, reinterpret_cast<LPARAM>(remote), got) || !got ||
-            !ReadProcessMemory(explorer, remote, &button, sizeof(button), nullptr))
+        DWORD owner = 0;
+        if (!GetWindowThreadProcessId(toolbar, &owner) || owner != pid) {
+            ok = false;
+            break;
+        }
+        if (!ask(TB_GETBUTTON, i, reinterpret_cast<LPARAM>(remote), got)) {
+            // 超时后不能再使用或释放此缓冲区。等旧 Explorer 退出，由系统回收。
+            s_pendingToolbarRead = explorer;
+            Log(L"托盘工具栏未确认读完，暂用上次的图标快照");
+            return false;
+        }
+        if (!got || !ReadProcessMemory(explorer, remote, &button, sizeof(button), nullptr))
             continue;
         // 藏起来的按钮是程序设成不显示的图标；程序退出了没来得及删的图标，窗口已经没了
         if ((button.fsState & TBSTATE_HIDDEN) || !button.dwData ||
@@ -463,17 +513,7 @@ bool LoadFromToolbar(std::vector<TrayApp>& apps) {
         TrayApp app;
         app.exe = GetProcessPath(data.hwnd);
         if (app.exe.empty()) continue;
-        // 先问长度，放得下才让它写（它不管缓冲区多大）
-        DWORD_PTR length = 0;
-        std::wstring tip;
-        if (ask(TB_GETBUTTONTEXTW, static_cast<WPARAM>(button.idCommand), 0, length) && length > 0 &&
-            length < kTextChars &&
-            ask(TB_GETBUTTONTEXTW, static_cast<WPARAM>(button.idCommand), reinterpret_cast<LPARAM>(remote + kTextAt),
-                length)) {
-            tip.resize(length);
-            if (!ReadProcessMemory(explorer, remote + kTextAt, tip.data(), length * sizeof(wchar_t), nullptr)) tip.clear();
-        }
-        app.name = FirstLine(tip);
+        if (haveNames) app.name = ToolbarButtonName(accessible.p, static_cast<LONG>(i + 1));
         if (app.name.empty()) app.name = FileName(app.exe);
         if (!seen.emplace(reinterpret_cast<UINT_PTR>(data.hwnd), data.id).second) continue;
         app.iconId = {sizeof(NOTIFYICONIDENTIFIER), data.hwnd, data.id, {}};
@@ -492,7 +532,13 @@ bool LoadFromToolbar(std::vector<TrayApp>& apps) {
 
 std::vector<TrayApp> Load() {
     std::vector<TrayApp> apps;
-    if (!LegacyTray() || !LoadFromToolbar(apps)) apps = LoadFromSettings();
+    if (!LegacyTray() || !LoadFromToolbar(apps)) {
+        if (s_pendingToolbarRead) {
+            std::lock_guard<std::mutex> guard(s_lock);
+            return s_apps;
+        }
+        apps = LoadFromSettings();
+    }
     std::map<std::pair<std::wstring, std::wstring>, std::vector<TrayApp*>> sameName;
     std::map<DWORD, ULONGLONG> startTimes;
     for (auto& app : apps) {
@@ -518,13 +564,17 @@ std::vector<TrayApp> Load() {
 
 DWORD WINAPI LoadThread(LPVOID) {
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // SHGetFileInfo 要
-    std::vector<TrayApp> apps = Load();
-    {
+    for (;;) {
+        std::vector<TrayApp> apps = Load();
         std::lock_guard<std::mutex> guard(s_lock);
         s_apps = std::move(apps);
+        if (!s_refreshQueued) {
+            s_loading = false;
+            break;
+        }
+        s_refreshQueued = false;
     }
     if (SUCCEEDED(co)) CoUninitialize();
-    s_loading = false;
     return 0;
 }
 
@@ -1267,9 +1317,15 @@ void StartJob(Job* job) {
 bool Tray_IsCurrentCleanup(WPARAM serial) { return serial > 2 && s_clickSerial == serial && !s_clicking; }
 
 void Tray_Refresh() {
-    if (s_loading.exchange(true)) return;
-    if (HANDLE h = CreateThread(nullptr, 0, LoadThread, nullptr, 0, nullptr)) CloseHandle(h);
-    else s_loading = false;
+    std::lock_guard<std::mutex> guard(s_lock);
+    if (s_loading) {
+        s_refreshQueued = true;
+        return;
+    }
+    if (HANDLE h = CreateThread(nullptr, 0, LoadThread, nullptr, 0, nullptr)) {
+        s_loading = true;
+        CloseHandle(h);
+    }
 }
 
 namespace {
