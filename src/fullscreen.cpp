@@ -9,8 +9,12 @@
 // 工作区一变，桌面会重新排列图标，所以打开前记下图标的位置，关掉以后摆回去。
 #include "common.h"
 
+#include <sddl.h>
+
+#include <array>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
 
 namespace app {
@@ -169,8 +173,8 @@ bool ExplorerRunning() {
 }
 
 // 系统的自动隐藏设置：1 = 开着，0 = 关着，-1 = 不知道（资源管理器没在运行、卡住了，或者问的时候退出了）
-int AutoHideState() {
-    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+int AutoHideState(HWND tray = nullptr) {
+    if (!tray) tray = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!tray || IsHungAppWindow(tray)) return -1;
     APPBARDATA abd = {sizeof(abd)};
     abd.hWnd = tray;
@@ -179,16 +183,97 @@ int AutoHideState() {
     return (state & ABS_AUTOHIDE) ? 1 : 0;
 }
 
+using StuckRectsSettings = std::array<BYTE, 48>;
+
+bool ClearPersistedAutoHide(StuckRectsSettings& settings) {
+    auto readField = [&](size_t offset) {
+        DWORD value = 0;
+        std::memcpy(&value, settings.data() + offset, sizeof(value));
+        return value;
+    };
+    const DWORD flags = readField(8);
+    constexpr DWORD knownFlags = ABS_AUTOHIDE | ABS_ALWAYSONTOP;
+    // 未识别的记录不改写。Settings 是 Explorer 的内部格式。
+    if (readField(0) != settings.size() || readField(12) > ABE_BOTTOM ||
+        (flags & ~knownFlags) || !(flags & ABS_AUTOHIDE)) return false;
+    settings[8] &= static_cast<BYTE>(~ABS_AUTOHIDE);
+    return true;
+}
+
+std::wstring TokenUserSid(HANDLE token) {
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    if (!size) return {};
+    std::vector<BYTE> data(size);
+    if (!GetTokenInformation(token, TokenUser, data.data(), size, &size)) return {};
+    LPWSTR text = nullptr;
+    if (!ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(data.data())->User.Sid, &text)) return {};
+    std::wstring sid(text);
+    LocalFree(text);
+    return sid;
+}
+
+std::wstring TaskbarSettingsPath(const std::wstring& currentSid, const std::wstring& explorerSid) {
+    if (explorerSid.empty() || currentSid != explorerSid) return {};
+    return explorerSid + L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StuckRects3";
+}
+
+// Windows 11 上 ABM_SETSTATE(0) 更新资源管理器内存里的自动隐藏状态，但往往不立刻写回 StuckRects3。
+// 残留的自动隐藏位会导致资源管理器崩溃重启后以自动隐藏状态启动，进而扩出工作区、打乱桌面图标。
+// 核对任务栏和调用者属于同一用户，再写入该 SID 的设置。
+void SyncAutoHideRegistryOff() {
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    DWORD explorerPid = 0;
+    if (!tray || AutoHideState(tray) != 0 || !GetWindowThreadProcessId(tray, &explorerPid) || !explorerPid) return;
+    HANDLE explorer = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, explorerPid);
+    if (!explorer) return;
+    HANDLE token = nullptr;
+    std::wstring explorerSid;
+    if (OpenProcessToken(explorer, TOKEN_QUERY, &token)) {
+        explorerSid = TokenUserSid(token);
+        CloseHandle(token);
+    }
+    CloseHandle(explorer);
+    const std::wstring path = TaskbarSettingsPath(TokenUserSid(GetCurrentThreadEffectiveToken()), explorerSid);
+    if (path.empty()) return;
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_USERS, path.c_str(), 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key) != ERROR_SUCCESS)
+        return;
+    auto readSettings = [&](StuckRectsSettings& settings) {
+        DWORD type = 0, size = static_cast<DWORD>(settings.size());
+        return RegQueryValueExW(key, L"Settings", nullptr, &type, settings.data(), &size) == ERROR_SUCCESS &&
+               type == REG_BINARY && size == settings.size();
+    };
+    StuckRectsSettings original{};
+    if (readSettings(original)) {
+        auto updated = original;
+        StuckRectsSettings latest{};
+        DWORD currentPid = 0;
+        if (ClearPersistedAutoHide(updated) && AutoHideState(tray) == 0 && readSettings(latest) && latest == original &&
+            GetWindowThreadProcessId(tray, &currentPid) && currentPid == explorerPid &&
+            RegSetValueExW(key, L"Settings", 0, REG_BINARY, updated.data(), static_cast<DWORD>(updated.size())) == ERROR_SUCCESS) {
+            Log(L"已同步任务栏自动隐藏注册表状态为关闭");
+        }
+    }
+    RegCloseKey(key);
+}
+
 // 上次运行打开了自动隐藏、没来得及关就退出了（被强行结束、崩溃、退出时资源管理器没在运行）。
 // 关不掉、或者不知道现在是什么状态的话记号留着，资源管理器回来以后、或者下次启动时再关
 void UndoSavedAutoHide() {
     DesktopIcons_Recover();
-    if (!GetRestoreAutoHideFlag()) return;
+    if (!GetRestoreAutoHideFlag()) {
+        if (g_settings.autoHideOnFullscreen || !g_settings.includeApps.empty() || g_settings.alwaysHideTaskbar)
+            SyncAutoHideRegistryOff();
+        return;
+    }
     int state = AutoHideState();
     if (state < 0) return;
     if (state > 0) {
         Log(L"上次没关掉自动隐藏任务栏，现在关掉");
         if (!Taskbar_SetAutoHide(false)) return;
+    } else {
+        SyncAutoHideRegistryOff();
     }
     SetRestoreAutoHideFlag(false);
 }
@@ -776,6 +861,7 @@ void ShrinkShown();
 void CALLBACK OnAfterAutoHide(HWND hwnd, UINT, UINT_PTR id, DWORD) {
     KillTimer(hwnd, id);
     if (s_ownAutoHide) return;
+    SyncAutoHideRegistryOff();
     for (const Before& b : s_before) {
         MONITORINFO mi = {sizeof(mi)};
         if (!GetMonitorInfoW(b.monitor, &mi) || !EqualRect(&mi.rcMonitor, &b.screen)) continue;  // 屏幕拔了或者改了分辨率
@@ -1237,8 +1323,8 @@ void EvaluateNow(bool enforce) {
     // 挪过的按新位置记，免得关掉自动隐藏以后拿旧位置把用户摆好的图标挪回去。
     // 要关自动隐藏时 RequestAutoHideOff 会先读完；不稳定的时候（正在开、正在关）读到的不算数
     bool steady = AutoHideSteady();
-    const bool desktop = fg && (steady || g_settings.autoHideOnFullscreen) && InList(GetClassNameStr(fg), kDesktopClasses);
-    if (g_settings.autoHideOnFullscreen && !s_ownAutoHide) DesktopIcons_ObserveIdle(desktop ? fg : nullptr);
+    const bool desktop = fg && InList(GetClassNameStr(fg), kDesktopClasses);
+    if (!s_ownAutoHide) DesktopIcons_ObserveIdle(desktop ? fg : nullptr);
     if (steady && desktop) {
         if (!s_desktopMarked && DesktopIcons_Mark()) {
             s_desktopMarked = true;
@@ -1427,10 +1513,8 @@ void Fullscreen_OnTaskbarCreated() {
     Log(L"资源管理器启动了");
     s_explorerStartedAt = GetTickCount();
     s_offFailedAt = 0;  // 刚才是因为它没在运行才关不掉的，现在马上再试
-    if (!s_ownAutoHide) {
-        UndoSavedAutoHide();
-        DesktopIcons_TaskbarReady();
-    }
+    if (!s_ownAutoHide) UndoSavedAutoHide();
+    DesktopIcons_TaskbarReady();
     if (s_ownAutoHide && !s_targetMonitor) RequestAutoHideOff(nullptr);  // 功能关着时没有定时器重试
     Evaluate(true);
 }
@@ -1500,7 +1584,10 @@ bool Taskbar_SetAutoHide(bool on) {
     UINT state = static_cast<UINT>(SHAppBarMessage(ABM_GETSTATE, &abd));
     if (!alive()) return false;
     UINT want = on ? (state | ABS_AUTOHIDE) : (state & ~static_cast<UINT>(ABS_AUTOHIDE));
-    if (want == state) return true;
+    if (want == state) {
+        if (!on) SyncAutoHideRegistryOff();
+        return true;
+    }
     abd.lParam = want;
     double start = NowMs();
     SHAppBarMessage(ABM_SETSTATE, &abd);  // 资源管理器改完设置、广播完工作区的变化才返回
@@ -1510,6 +1597,7 @@ bool Taskbar_SetAutoHide(bool on) {
         if (i) Sleep(20);
         done = ((SHAppBarMessage(ABM_GETSTATE, &abd) & ABS_AUTOHIDE) != 0) == on && alive();
     }
+    if (done && !on) SyncAutoHideRegistryOff();
     Log(L"%ls自动隐藏任务栏%ls，用了 %.0f 毫秒", on ? L"打开" : L"关闭", done ? L"" : L"失败", NowMs() - start);
     return done;
 }

@@ -96,6 +96,30 @@ bool Eligible(HWND hwnd, bool requireTitle) {
 
 void CheckFullscreen(Checks& checks) {
     using namespace app;
+    StuckRectsSettings savedTaskbar{};
+    savedTaskbar[0] = static_cast<BYTE>(savedTaskbar.size());
+    savedTaskbar[8] = ABS_AUTOHIDE | ABS_ALWAYSONTOP;
+    savedTaskbar[12] = ABE_BOTTOM;
+    savedTaskbar[25] = 0x80;
+    auto expected = savedTaskbar;
+    expected[8] = ABS_ALWAYSONTOP;
+    checks.Expect(ClearPersistedAutoHide(savedTaskbar) && savedTaskbar == expected,
+                  "syncing the known Explorer record only clears the auto-hide bit");
+    checks.Expect(!ClearPersistedAutoHide(savedTaskbar), "the persisted off state needs no write");
+    auto unknown = expected;
+    unknown[0] = 40;
+    unknown[8] |= ABS_AUTOHIDE;
+    checks.Expect(!ClearPersistedAutoHide(unknown) && (unknown[8] & ABS_AUTOHIDE),
+                  "an unrecognized Explorer record is preserved");
+    const std::wstring desktopUser = L"S-1-5-21-100-200-300-1001";
+    const std::wstring otherUser = L"S-1-5-21-100-200-300-1002";
+    checks.Expect(TaskbarSettingsPath(desktopUser, desktopUser) ==
+                      desktopUser + L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StuckRects3",
+                  "auto-hide sync targets the Explorer user's hive");
+    checks.Expect(TaskbarSettingsPath(otherUser, desktopUser).empty() &&
+                      TaskbarSettingsPath(desktopUser, L"").empty() && TaskbarSettingsPath(L"", desktopUser).empty(),
+                  "auto-hide sync leaves settings alone when account verification fails");
+
     g_settings = Settings{};
     foreground = kFirst;
     EvaluateNow(true);
