@@ -16,6 +16,7 @@
 #include "common.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 
@@ -25,9 +26,11 @@ namespace {
 // 主线程启停
 HANDLE s_thread = nullptr;
 DWORD s_threadId = 0;
+bool s_exiting = false;  // 主线程使用，退出超时时不能再开第二个线程共用同一组钩子状态
 constexpr UINT kMsgTogglePin = WM_APP + 1;   // 发给小窗口线程：wParam 是要固定 / 取消固定的窗口
 constexpr UINT kMsgSetTopmost = WM_APP + 2;  // 发给小窗口线程：wParam 是固定的小窗口要不要在所有窗口上面
 bool s_topmostSetting = false;               // 最近一次告诉小窗口线程的（线程启动前设好，它启动时照这个来）
+std::atomic<int> s_theme{kThemeSystem};      // 同步主线程主题，避免 Toast 在工作线程直接读 g_settings.theme
 
 // 以下只在小窗口线程里访问
 HWINEVENTHOOK s_hook = nullptr;
@@ -90,10 +93,10 @@ void Forget(HWND hwnd) {
 // 置顶的固定小窗口最大化（或铺满屏幕）、最小化了就不再管它，关掉了就忘掉。
 // 最小化有事件，最大化不一定有（已经在前台时），所以有置顶的小窗口时隔一会儿看一眼
 constexpr UINT kRaisedCheckMs = 500;
-void CALLBACK OnRaisedCheck(HWND, UINT, UINT_PTR, DWORD) {
+void CALLBACK OnRaisedCheck(HWND, UINT, UINT_PTR id, DWORD) {
+    if (id != s_raisedTimer) return;
     for (HWND h : std::vector<HWND>(s_raised)) {
-        if (!IsWindow(h)) s_raised.erase(std::remove(s_raised.begin(), s_raised.end(), h), s_raised.end());
-        else if (IsIconic(h) || IsZoomed(h) || IsBigWindow(h)) Forget(h);
+        if (!IsWindow(h) || IsIconic(h) || IsZoomed(h) || IsBigWindow(h)) Forget(h);
     }
     if (s_raised.empty() && s_raisedTimer) {
         KillTimer(nullptr, s_raisedTimer);
@@ -126,6 +129,7 @@ std::vector<HWND> CoveredFloats(HWND big) {
     for (HWND h : std::vector<HWND>(s_floats))
         if (IsBigWindow(h)) Forget(h);
     std::vector<HWND> covered;
+    if (s_floats.empty()) return covered;
     for (HWND h = GetWindow(big, GW_HWNDNEXT); h; h = GetWindow(h, GW_HWNDNEXT))
         if (std::find(s_floats.begin(), s_floats.end(), h) != s_floats.end() && IsFloatOver(h, big)) covered.push_back(h);
     return covered;
@@ -144,14 +148,17 @@ bool OthersBetween(HWND big, HWND lowest, const std::vector<HWND>& covered) {
 
 void Schedule();
 
-void CALLBACK OnCheck(HWND, UINT, UINT_PTR, DWORD) {
+void CALLBACK OnCheck(HWND, UINT, UINT_PTR id, DWORD) {
+    if (id != s_timer) return;
     KillTimer(nullptr, s_timer);
     s_timer = 0;
+    if (s_floats.empty()) return;
     HWND big = s_big;
     if (!big || GetForegroundWindow() != big || !IsBigWindow(big)) return;
     // 置顶的大窗口不动：插到普通窗口后面会让它丢掉置顶
     if (GetWindowLongPtrW(big, GWL_EXSTYLE) & WS_EX_TOPMOST) return;
     std::vector<HWND> covered = CoveredFloats(big);
+    if (s_floats.empty()) return;
     if (covered.empty() && s_stage == 0)
         Log(L"小窗口留在上面：%ls 在前台，双击过的 %d 个小窗口都没被盖住", GetClassNameStr(big).c_str(),
             static_cast<int>(s_floats.size()));
@@ -179,6 +186,7 @@ void Schedule() {
 
 // 大窗口到前台了，或者在已经是前台的大窗口里按了鼠标：从头开始复查
 void Watch(HWND big) {
+    if (s_floats.empty()) return;
     s_big = big;
     s_stage = 0;
     Schedule();
@@ -207,12 +215,14 @@ void Restore() {
     s_lifted.clear();
 }
 
-void CALLBACK OnLiftTimer(HWND, UINT, UINT_PTR, DWORD) { Restore(); }
+void CALLBACK OnLiftTimer(HWND, UINT, UINT_PTR id, DWORD) {
+    if (id == s_liftTimer) Restore();
+}
 
 // 鼠标在大窗口上按下（还没交给它）：浮在它上面的小窗口临时置顶
 void BeforeClick(HWND big) {
     static bool busy = false;  // 等对方响应时可能又收到钩子调用
-    if (busy || !IsBigWindow(big)) return;
+    if (busy || s_floats.empty() || !IsBigWindow(big)) return;
     std::vector<HWND> above;  // 从下到上
     for (HWND h = GetWindow(big, GW_HWNDPREV); h; h = GetWindow(h, GW_HWNDPREV))
         if (std::find(s_floats.begin(), s_floats.end(), h) != s_floats.end() && IsFloatOver(h, big))
@@ -260,7 +270,8 @@ bool IsDoubleClick(HWND root, const MSLLHOOKSTRUCT& m) {
 // 双击后过一会儿再固定：双击的是标题栏的话窗口会最大化（或者还原），那就不算
 HWND s_pinLater = nullptr;
 UINT_PTR s_pinTimer = 0;
-void CALLBACK OnPinLater(HWND, UINT, UINT_PTR, DWORD) {
+void CALLBACK OnPinLater(HWND, UINT, UINT_PTR id, DWORD) {
+    if (id != s_pinTimer) return;
     KillTimer(nullptr, s_pinTimer);
     s_pinTimer = 0;
     HWND h = s_pinLater;
@@ -269,7 +280,7 @@ void CALLBACK OnPinLater(HWND, UINT, UINT_PTR, DWORD) {
 }
 
 LRESULT CALLBACK MouseProc(int code, WPARAM wParam, LPARAM lParam) {
-    if (code == HC_ACTION &&
+    if (code == HC_ACTION && (wParam == WM_LBUTTONDOWN || !s_floats.empty()) &&
         (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN || wParam == WM_XBUTTONDOWN)) {
         const auto& m = *reinterpret_cast<MSLLHOOKSTRUCT*>(lParam);
         if (HWND root = GetAncestor(WindowFromPoint(m.pt), GA_ROOT)) {
@@ -287,6 +298,7 @@ LRESULT CALLBACK MouseProc(int code, WPARAM wParam, LPARAM lParam) {
 void CALLBACK OnEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG, DWORD, DWORD) {
     if (!hwnd) return;
     if (event == EVENT_SYSTEM_CAPTURESTART || event == EVENT_SYSTEM_CAPTUREEND) {
+        if (s_floats.empty()) return;
         // 鼠标按下、松开：点的是前台的大窗口（它里面的子窗口也算）
         HWND root = GetAncestor(hwnd, GA_ROOT);
         if (root && root == GetForegroundWindow() && IsBigWindow(root)) Watch(root);
@@ -298,6 +310,7 @@ void CALLBACK OnEvent(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject, LONG
         return;
     }
     if (event != EVENT_SYSTEM_FOREGROUND) return;  // 钩的是一段范围，中间别的事件不管
+    if (s_floats.empty() && s_lifted.empty()) return;
     if (IsBigWindow(hwnd)) {
         Forget(hwnd);  // 小窗口最大化了，就不再算小窗口
         Watch(hwnd);
@@ -327,7 +340,8 @@ void HideToast() {
     if (s_toast) ShowWindow(s_toast, SW_HIDE);
 }
 
-void CALLBACK OnToastTimer(HWND, UINT, UINT_PTR, DWORD) {
+void CALLBACK OnToastTimer(HWND, UINT, UINT_PTR id, DWORD) {
+    if (id != s_toastTimer) return;
     double t = NowMs() - s_toastAt - kToastHoldMs;
     if (t < 0) return;
     if (t >= kToastFadeMs || !s_toast || !AnimationsOn()) {
@@ -362,12 +376,12 @@ void ShowToast(HWND target, const std::wstring& text) {
     HMONITOR monitor = onWindow ? MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST)
                                 : MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = {sizeof(mi)};
-    GetMonitorInfoW(monitor, &mi);
+    if (!GetMonitorInfoW(monitor, &mi)) return;
     const RECT& work = mi.rcWork;
     if (!onWindow) anchor = work;
 
     float scale = MonitorScale(monitor);
-    bool light = ThemeIsLight(g_settings.theme, true);
+    bool light = ThemeIsLight(s_theme.load(), true);
     FontFamily family(L"Microsoft YaHei UI");
     std::unique_ptr<FontFamily> fallback;
     const FontFamily* fam = &family;
@@ -386,13 +400,18 @@ void ShowToast(HWND target, const std::wstring& text) {
     }
     float shadow = 10 * scale, h = 36 * scale;
     float w = std::min(measured.Width + 36 * scale, static_cast<float>(work.right - work.left) - 2 * shadow);
+    if (w <= 0 || h <= 0) return;
     int width = static_cast<int>(std::ceil(w + 2 * shadow)), height = static_cast<int>(std::ceil(h + 2 * shadow));
+    if (width <= 0 || height <= 0) return;
 
     BITMAPINFO bi = {};
     bi.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB};
     void* bits = nullptr;
     HBITMAP dib = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!dib) return;
+    if (!dib || !bits) {
+        if (dib) DeleteObject(dib);
+        return;
+    }
     {
         Bitmap canvas(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
         Graphics g(&canvas);
@@ -429,7 +448,16 @@ void ShowToast(HWND target, const std::wstring& text) {
     x = std::max(work.left, std::min(x, work.right - width));
     y = std::max(work.top, std::min(y, work.bottom - height));
     HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) {
+        DeleteObject(dib);
+        return;
+    }
     HGDIOBJ old = SelectObject(dc, dib);
+    if (!old || old == HGDI_ERROR) {
+        DeleteDC(dc);
+        DeleteObject(dib);
+        return;
+    }
     POINT pos = {x, y}, src = {0, 0};
     SIZE size = {width, height};
     BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
@@ -524,6 +552,13 @@ DWORD WINAPI FloatThread(LPVOID ready) {
 }  // namespace
 
 void FloatWindows_Configure(bool enabled, bool topmost) {
+    s_theme.store(g_settings.theme);
+    if (s_exiting) {
+        if (WaitForSingleObject(s_thread, 0) != WAIT_OBJECT_0) return;
+        CloseHandle(s_thread);
+        s_thread = nullptr;
+        s_exiting = false;
+    }
     if (enabled && s_thread) {
         if (topmost != s_topmostSetting) PostThreadMessageW(s_threadId, kMsgSetTopmost, topmost, 0);
         s_topmostSetting = topmost;
@@ -539,7 +574,10 @@ void FloatWindows_Configure(bool enabled, bool topmost) {
         CloseHandle(ready);
     } else {
         PostThreadMessageW(s_threadId, WM_QUIT, 0, 0);
-        WaitForSingleObject(s_thread, 2000);
+        if (!WaitForGraphicsThread(s_thread, 2000)) {
+            s_exiting = true;
+            return;
+        }
         CloseHandle(s_thread);
         s_thread = nullptr;
     }
@@ -547,7 +585,7 @@ void FloatWindows_Configure(bool enabled, bool topmost) {
 
 void FloatWindows_TogglePin(HWND target) {
     if (!target) target = GetForegroundWindow();
-    if (s_thread) PostThreadMessageW(s_threadId, kMsgTogglePin, reinterpret_cast<WPARAM>(target), 0);
+    if (s_thread && !s_exiting) PostThreadMessageW(s_threadId, kMsgTogglePin, reinterpret_cast<WPARAM>(target), 0);
 }
 
 }  // namespace app

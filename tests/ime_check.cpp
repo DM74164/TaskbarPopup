@@ -12,6 +12,8 @@ const HWND kDefaultIme = reinterpret_cast<HWND>(0x7004);
 const HIMC kContext = reinterpret_cast<HIMC>(0x7005);
 HWND queriedContext = nullptr;
 bool nativeMode = false, imeOpen = true;
+bool remoteNative = true, remoteOpen = true, remoteIgnoreConversionClear = false;
+bool failAfterSet = false, failNextRead = false;
 int released = 0, legacyQueries = 0;
 
 DWORD WINAPI WindowThread(HWND hwnd, LPDWORD) {
@@ -58,11 +60,34 @@ BOOL WINAPI SetOpen(HIMC, BOOL open) {
 
 HWND WINAPI DefaultIme(HWND window) { return window == kExternal ? kDefaultIme : nullptr; }
 
-LRESULT WINAPI LegacyIme(HWND hwnd, UINT msg, WPARAM command, LPARAM, UINT, UINT, PDWORD_PTR result) {
-    if (hwnd != kDefaultIme || msg != WM_IME_CONTROL || (command != 1 && command != 5)) return 0;
-    ++legacyQueries;
-    *result = command == 1 ? IME_CMODE_NATIVE : 1;
-    return 1;
+LRESULT WINAPI LegacyIme(HWND hwnd, UINT msg, WPARAM command, LPARAM param, UINT, UINT, PDWORD_PTR result) {
+    if (hwnd != kDefaultIme || msg != WM_IME_CONTROL) return 0;
+    if (command == 1) {
+        ++legacyQueries;
+        *result = remoteNative ? IME_CMODE_NATIVE : 0;
+        return 1;
+    }
+    if (command == 5) {
+        if (failNextRead) {
+            failNextRead = false;
+            return 0;
+        }
+        ++legacyQueries;
+        *result = remoteOpen ? 1 : 0;
+        return 1;
+    }
+    if (command == 2) {
+        failNextRead = failAfterSet;
+        if (!remoteIgnoreConversionClear || (param & IME_CMODE_NATIVE)) remoteNative = (param & IME_CMODE_NATIVE) != 0;
+        *result = 0;
+        return 1;
+    }
+    if (command == 6) {
+        remoteOpen = param != 0;
+        *result = 0;
+        return 1;
+    }
+    return 0;
 }
 
 }  // namespace
@@ -100,4 +125,13 @@ void CheckImeContext(Checks& checks) {
     const int localReleases = released;
     checks.Expect(Ime_Get(kExternal).label == L"中" && legacyQueries == 2 && released == localReleases,
                   "a foreign thread uses the default IME window without borrowing a local context");
+    remoteIgnoreConversionClear = true;
+    failAfterSet = true;
+    checks.Expect(!Ime_Toggle(kExternal) && remoteOpen, "a failed verification must not force the remote IME closed");
+    failAfterSet = false;
+    checks.Expect(Ime_Toggle(kExternal) && !remoteOpen && Ime_Get(kExternal).label == L"英",
+                  "foreign IME toggle falls back to IMC_SETOPENSTATUS(0) when clearing NATIVE is ignored");
+    remoteIgnoreConversionClear = false;
+    checks.Expect(Ime_Toggle(kExternal) && remoteOpen && Ime_Get(kExternal).label == L"中",
+                  "foreign IME toggle re-opens native mode cleanly");
 }

@@ -48,7 +48,10 @@ std::shared_ptr<Gdiplus::Bitmap> GetIcon(HWND h, const std::wstring& exePath, Wi
         bmp = BitmapFromIcon(sfi.hIcon);
         DestroyIcon(sfi.hIcon);
     }
-    if (bmp) s_exeIconCache.emplace(exePath, bmp);
+    if (bmp) {
+        if (s_exeIconCache.size() >= 256) s_exeIconCache.clear();
+        s_exeIconCache.emplace(exePath, bmp);
+    }
     return bmp;
 }
 
@@ -132,9 +135,9 @@ std::vector<WindowEntry> EnumerateWindows(HWND foreground, int iconPx, HMONITOR 
         DWORD pid = 0;
         GetWindowThreadProcessId(target, &pid);
         if (pid) {
-            std::wstring& path = paths[pid];
-            if (path.empty()) path = ToLower(GetProcessPath(target));
-            e.exePath = path;
+            auto [it, inserted] = paths.try_emplace(pid);
+            if (inserted) it->second = ToLower(GetProcessPath(target));
+            e.exePath = it->second;
         }
         e.aumid = GetWindowAumid(h);
         // 应用商店应用的框架窗口给不出应用自己的图标，按 AppUserModelID 向外壳要（带缓存）

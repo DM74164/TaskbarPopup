@@ -21,6 +21,7 @@
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 
 namespace app {
 namespace {
@@ -53,6 +54,7 @@ struct IconPos {
 
 HANDLE s_thread = nullptr;
 HANDLE s_orphan = nullptr;  // 退出时没等到的线程：它还用着下面这些全局的东西，退出前不能开新的
+bool s_finishing = false;   // 分离旧线程到确认它结束（或记入 s_orphan）之间也不能启动新线程
 DWORD s_threadId = 0;
 HANDLE s_savedEvent = nullptr;  // 手动重置；记图标位置期间不发信号
 HANDLE s_updatedEvent = nullptr;  // 手动重置；最后发出的那次 Update 还没读完时不发信号。关自动隐藏之前等它
@@ -277,7 +279,10 @@ bool DesktopView(Ref<IFolderView>& view) {
 }
 
 // 藏起图标时也记在设置文件里：被强行结束的话，下次启动时显示回来
-bool SavedHidden() { return GetPrivateProfileIntW(L"State", L"DesktopIconsHidden", 0, SettingsFile().c_str()) != 0; }
+bool SavedHidden() {
+    SettingsFileGuard guard;
+    return GetPrivateProfileIntW(L"State", L"DesktopIconsHidden", 0, SettingsFile().c_str()) != 0;
+}
 
 // 桌面上放图标的那个列表窗口
 HWND IconList(IFolderView* view) {
@@ -346,14 +351,22 @@ struct Dib {
         if (bmp) DeleteObject(bmp);
     }
     bool Create(int width, int height) {
+        if (width <= 0 || height <= 0) return false;
         if (bits && w == width && h == height) return true;
         BITMAPINFO bi = {};
         bi.bmiHeader = {sizeof(BITMAPINFOHEADER), width, -height, 1, 32, BI_RGB, 0, 0, 0, 0, 0};
         void* p = nullptr;
         if (!dc) dc = CreateCompatibleDC(nullptr);
         HBITMAP b = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &p, nullptr, 0) : nullptr;
-        if (!b) return false;
+        if (!b || !p) {
+            if (b) DeleteObject(b);
+            return false;
+        }
         HGDIOBJ prev = SelectObject(dc, b);
+        if (!prev || prev == HGDI_ERROR) {
+            DeleteObject(b);
+            return false;
+        }
         if (bmp) DeleteObject(bmp);
         else old = prev;
         bmp = b;
@@ -473,6 +486,7 @@ void LogCoverOnScreen() {
     Dib screen;
     if (!screen.Create(w, h)) return;
     HDC sdc = GetDC(nullptr);
+    if (!sdc) return;
     BitBlt(screen.dc, 0, 0, w, h, sdc, s_shotArea.left, s_shotArea.top, SRCCOPY);
     ReleaseDC(nullptr, sdc);
     GdiFlush();
@@ -552,7 +566,7 @@ bool ShowCover() {
         HideCover();
         return false;
     }
-    if (g_settings.debugLog && !s_coverShown) LogCoverPlace();
+    if (g_debugLog && !s_coverShown) LogCoverPlace();
     s_coverShown = true;
     return true;
 }
@@ -610,6 +624,18 @@ void Reshoot(UINT session) {
     }
 }
 
+// 换屏后图标坐标可能还在旧屏幕上，先裁到照片范围再计算行偏移。
+void MarkIconCell(std::vector<BYTE>& cell, const RECT& area, POINT pt, POINT spacing) {
+    const LONG width = area.right - area.left, height = area.bottom - area.top;
+    const LONGLONG x = static_cast<LONGLONG>(pt.x) - area.left, y = static_cast<LONGLONG>(pt.y) - area.top;
+    const auto left = std::max<LONGLONG>(0, x - 8), top = std::max<LONGLONG>(0, y - 8);
+    const auto right = std::min<LONGLONG>(width, x + spacing.x + 8);
+    const auto bottom = std::min<LONGLONG>(height, y + spacing.y + 8);
+    if (left >= right || top >= bottom) return;
+    for (auto row = top; row < bottom; ++row)
+        std::fill_n(cell.data() + row * width + left, right - left, BYTE{1});
+}
+
 // 图标刚藏起来、照片整张盖着（被全屏窗口挡着，看不见）：再给桌面拍一张，这张只有壁纸。和照片比，不一样的地方
 // （只看图标所在的格子）就是图标和文字，向外多留两个点；照片改成只盖这些地方，其余透明。动态壁纸、幻灯片壁纸照常露着动，
 // 换回真图标时也只换图标那一块，不会看到壁纸跳一下
@@ -620,6 +646,7 @@ void MaskCover() {
     int w = rr.right - rr.left, h = rr.bottom - rr.top;
     LONG aw = s_shotArea.right - s_shotArea.left, ah = s_shotArea.bottom - s_shotArea.top;
     LONG ox = s_shotArea.left - s_shotWindow.left, oy = s_shotArea.top - s_shotWindow.top;
+    if (aw <= 0 || ah <= 0 || ox < 0 || oy < 0 || aw > w - ox || ah > h - oy) return;
     double start = NowMs();
     WaitForVBlank();  // 图标窗口藏起来要等一帧才从画面上消失
     auto bareShot = std::make_unique<Dib>();
@@ -637,13 +664,10 @@ void MaskCover() {
         for (const IconPos& icon : s_icons) {
             POINT pt = icon.pt;
             MapWindowPoints(s_hiddenList, nullptr, &pt, 1);
-            LONG l = std::max<LONG>(0, pt.x - 8 - s_shotArea.left), t = std::max<LONG>(0, pt.y - 8 - s_shotArea.top);
-            LONG r = std::min<LONG>(aw, pt.x + spacing.x + 8 - s_shotArea.left);
-            LONG b = std::min<LONG>(ah, pt.y + spacing.y + 8 - s_shotArea.top);
-            for (LONG y = t; y < b; ++y) std::fill(cell.begin() + y * aw + l, cell.begin() + y * aw + std::max(l, r), 1);
+            MarkIconCell(cell, s_shotArea, pt, spacing);
         }
     } else {
-        std::fill(cell.begin(), cell.end(), 1);
+        std::fill(cell.begin(), cell.end(), BYTE{1});
     }
     // 不一样的点，再向外扩两个点（先横着扩、再竖着扩）
     std::vector<BYTE> diff(cell.size(), 0), wide(cell.size(), 0);
@@ -661,7 +685,7 @@ void MaskCover() {
             if (diff[static_cast<size_t>(y) * aw + x])
                 for (LONG k = std::max<LONG>(0, x - kGrow); k <= std::min<LONG>(aw - 1, x + kGrow); ++k)
                     wide[static_cast<size_t>(y) * aw + k] = 1;
-    std::fill(diff.begin(), diff.end(), 0);
+    std::fill(diff.begin(), diff.end(), BYTE{0});
     long covered = 0;
     for (LONG y = 0; y < ah; ++y)
         for (LONG x = 0; x < aw; ++x)
@@ -707,7 +731,7 @@ void MaskCover() {
             }
         }
     }
-    if (g_settings.debugLog) s_bare = std::move(bareShot);
+    if (g_debugLog) s_bare = std::move(bareShot);
     Log(L"照片改成只盖图标（%.1f%% 的地方%ls），用了 %.0f 毫秒", 100.0 * covered / (static_cast<double>(aw) * ah),
         cells ? L"" : L"，没读到图标格子", NowMs() - start);
 }
@@ -715,7 +739,7 @@ void MaskCover() {
 // 诊断日志开着时：照片撤掉以后，把屏幕上露着的桌面和照片比一比，两张图存到设置文件夹里（desktop-photo.png、
 // desktop-screen.png），看照片和真桌面哪里不一样
 void DiagnoseShot() {
-    if (!g_settings.debugLog || !s_shotBits) return;
+    if (!g_debugLog || !s_shotBits) return;
     int w = s_shotArea.right - s_shotArea.left, h = s_shotArea.bottom - s_shotArea.top;
     int sw = s_shotWindow.right - s_shotWindow.left;
     const DWORD* photo = s_shotBits + static_cast<size_t>(s_shotArea.top - s_shotWindow.top) * sw +
@@ -723,6 +747,7 @@ void DiagnoseShot() {
     Dib screen;
     if (!screen.Create(w, h)) return;
     HDC sdc = GetDC(nullptr);
+    if (!sdc) return;
     BitBlt(screen.dc, 0, 0, w, h, sdc, s_shotArea.left, s_shotArea.top, SRCCOPY);
     ReleaseDC(nullptr, sdc);
     GdiFlush();
@@ -743,7 +768,7 @@ void DiagnoseShot() {
     bool busy = PeekMessageW(&pending, reinterpret_cast<HWND>(-1), 0, 0, PM_NOREMOVE) != FALSE;
     Log(L"诊断：屏幕上露着的桌面（照片盖着的地方）取了 %ld 个点，和照片不一样的 %ld 个，平均每个颜色分量差 %.2f", seen, bad,
         seen ? sum / seen / 3 : 0.0);
-    if (busy) return;
+    if (busy || s_quit) return;
     CLSID png = {0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e}};
     Gdiplus::Bitmap a(w, h, sw * 4, PixelFormat32bppRGB, reinterpret_cast<BYTE*>(const_cast<DWORD*>(photo)));
     Gdiplus::Bitmap b(w, h, w * 4, PixelFormat32bppRGB, reinterpret_cast<BYTE*>(screen.bits));
@@ -788,7 +813,7 @@ bool WaitForIconPaint(HWND list, UINT session) {
 void ShowIcons(UINT paintSession) {
     if (!s_hiddenList) return;
     HWND list = s_hiddenList;
-    const bool diagnose = g_settings.debugLog && s_coverShown;
+    const bool diagnose = g_debugLog && s_coverShown;
     if (diagnose) LogCoverOnScreen();
     if (!paintSession) HideCover();
     bool painted = false;
@@ -2014,6 +2039,7 @@ DWORD WINAPI ThreadProc(LPVOID ready) {
 }
 
 bool EnsureThread() {
+    if (s_finishing) return false;
     if (s_thread) return true;
     if (s_orphan) {
         if (WaitForSingleObject(s_orphan, 0) != WAIT_OBJECT_0) return false;
@@ -2051,13 +2077,15 @@ void DesktopIcons_BeginSession() {
 }
 
 void DesktopIcons_WaitSaved(DWORD ms) {
-    if (!s_savedEvent) return;
-    UINT session;
+    HANDLE ev = nullptr;
+    UINT session = 0;
     {
         std::lock_guard<std::mutex> guard(s_lock);
+        ev = s_savedEvent;
         session = s_session;
     }
-    if (WaitForSingleObject(s_savedEvent, ms) != WAIT_TIMEOUT) return;
+    if (!ev) return;
+    if (WaitForSingleObject(ev, ms) != WAIT_TIMEOUT) return;
     std::lock_guard<std::mutex> guard(s_lock);
     if (session == s_session) s_discardFrom = session;
 }
@@ -2076,7 +2104,12 @@ void DesktopIcons_UpdateMoved() {
 }
 
 void DesktopIcons_WaitUpdated(DWORD ms) {
-    if (s_updatedEvent) WaitForSingleObject(s_updatedEvent, ms);
+    HANDLE ev = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(s_lock);
+        ev = s_updatedEvent;
+    }
+    if (ev) WaitForSingleObject(ev, ms);
 }
 
 void DesktopIcons_AbandonUpdates() {
@@ -2221,7 +2254,7 @@ std::wstring s_lastDesktop;  // 上次记下的桌面窗口的样子
 
 // 诊断：桌面那几层窗口（显示 / 隐藏、位置、父窗口）一变就记一行，查图标被谁藏掉
 void DesktopIcons_LogWindows() {
-    if (!g_settings.debugLog) {
+    if (!g_debugLog) {
         s_lastDesktop.clear();
         return;
     }
@@ -2243,29 +2276,37 @@ void DesktopIcons_LogWindows() {
 }
 
 void DesktopIcons_Finish(DWORD ms) {
+    HANDLE thread = nullptr;
+    DWORD threadId = 0;
     {
         std::lock_guard<std::mutex> guard(s_lock);
+        if (s_finishing) return;
         const bool checkpoint = s_saveLayoutOnExit && !s_snapshot && g_settings.autoHideOnFullscreen;
+        s_saveLayoutOnExit = false;
         if (!s_thread && (!checkpoint || !EnsureThread())) return;
         ++s_session;  // 还在排队、在等的摆放请求都作废
         if (s_snapshot) PostThreadMessageW(s_threadId, kCmdFinish, s_session, 0);
         else if (checkpoint) PostThreadMessageW(s_threadId, kCmdSaveCheckpoint, s_session, 0);
         s_snapshot = false;
+        thread = std::exchange(s_thread, nullptr);
+        threadId = std::exchange(s_threadId, 0);
+        s_finishing = true;
     }
-    PostThreadMessageW(s_threadId, WM_QUIT, 0, 0);
-    if (WaitForSingleObject(s_thread, ms) == WAIT_TIMEOUT) {
+    PostThreadMessageW(threadId, WM_QUIT, 0, 0);
+    const bool done = WaitForGraphicsThread(thread, ms);
+    if (!done) {
         s_quit = true;  // 资源管理器卡住了，不等了；线程读完这次就退出
         DesktopIcons_EmergencyShow();  // 图标还藏着的话先显示出来，不摆位置了
         Log(L"摆桌面图标超时，不等了");
-        s_orphan = s_thread;
     } else {
         s_quit = false;
-        CloseHandle(s_thread);
+        CloseHandle(thread);
     }
-    s_thread = nullptr;
-    s_threadId = 0;
+    std::lock_guard<std::mutex> guard(s_lock);
+    if (!done) s_orphan = thread;
     if (s_savedEvent) SetEvent(s_savedEvent);
     if (s_updatedEvent) SetEvent(s_updatedEvent);
+    s_finishing = false;
 }
 
 }  // namespace app

@@ -120,6 +120,8 @@ struct Requests {
     SRWLOCK lock = SRWLOCK_INIT;
     CONDITION_VARIABLE wake = CONDITION_VARIABLE_INIT;
     bool quit = false;
+    bool reset = false;
+    WORD displayGeneration = 0;
     std::map<HMONITOR, int> sets;  // 每块屏幕只留最新的设置值，拖动时没来得及执行的旧值直接被覆盖
     std::vector<std::pair<HWND, HMONITOR>> queries;
 };
@@ -241,6 +243,12 @@ public:
     Worker(const Worker&) = delete;
     Worker& operator=(const Worker&) = delete;
 
+    void ResetMonitors() {
+        m_method.clear();
+        m_ddcRanges.clear();
+        WmiResetSet();
+    }
+
     // 返回 0~100，不支持返回 -1
     int Read(HMONITOR monitor) {
         int percent = -1;
@@ -308,7 +316,8 @@ private:
             if (!GetMonitorBrightness(list[i].hPhysicalMonitor, &lo, &cur, &hi) || hi <= lo) continue;
             ranges[i] = {lo, hi};
             cur = std::min(std::max(cur, lo), hi);
-            percent = static_cast<int>(((cur - lo) * 100 + (hi - lo) / 2) / (hi - lo));
+            const ULONGLONG span = static_cast<ULONGLONG>(hi) - lo;
+            percent = static_cast<int>(((static_cast<ULONGLONG>(cur - lo) * 100) + span / 2) / span);
             ok = true;
         }
         DestroyPhysicalMonitors(static_cast<DWORD>(list.size()), list.data());
@@ -331,7 +340,8 @@ private:
                     continue;
                 }
             }
-            DWORD value = r.min + (static_cast<DWORD>(percent) * (r.max - r.min) + 50) / 100;
+            const ULONGLONG span = static_cast<ULONGLONG>(r.max) - r.min;
+            DWORD value = r.min + static_cast<DWORD>((static_cast<ULONGLONG>(percent) * span + 50) / 100);
             if (SetMonitorBrightness(h, value))
                 any = true;
             else
@@ -399,17 +409,24 @@ private:
             if (HRESULT_FACILITY(hr) != FACILITY_ITF) WmiReset();
             return false;
         }
+        bool ok = true;
         for (;;) {
             IWbemClassObject* obj = nullptr;
             ULONG got = 0;
             // 半同步查询，上面那种 WBEM_E_NOT_SUPPORTED 也可能到这里才返回
             hr = results->Next(kWmiTimeoutMs, 1, &obj, &got);
-            if (FAILED(hr) || got == 0 || !obj) break;
+            if (FAILED(hr) || hr == WBEM_S_TIMEDOUT) {
+                SafeRelease(obj);
+                if (FAILED(hr) && HRESULT_FACILITY(hr) != FACILITY_ITF) WmiReset();
+                ok = false;  // 不用不完整的实例列表匹配显示器
+                break;
+            }
+            if (got == 0 || !obj) break;
             fn(obj);
             obj->Release();
         }
         results->Release();
-        return true;
+        return ok;
     }
 
     bool WmiRead(HMONITOR monitor, int& percent) {
@@ -502,11 +519,17 @@ DWORD WINAPI BrightnessThread(LPVOID param) {
         Worker worker(SUCCEEDED(com));
         for (;;) {
             AcquireSRWLockExclusive(&requests->lock);
-            while (!requests->quit && requests->sets.empty() && requests->queries.empty())
+            while (!requests->quit && !requests->reset && requests->sets.empty() && requests->queries.empty())
                 SleepConditionVariableSRW(&requests->wake, &requests->lock, INFINITE, 0);
             if (requests->quit) {
                 ReleaseSRWLockExclusive(&requests->lock);
                 break;
+            }
+            if (requests->reset) {
+                requests->reset = false;
+                ReleaseSRWLockExclusive(&requests->lock);
+                worker.ResetMonitors();
+                continue;
             }
             // 先设置后查询：拖动完马上查询时，报回去的是刚设置的新值
             if (!requests->sets.empty()) {
@@ -519,15 +542,16 @@ DWORD WINAPI BrightnessThread(LPVOID param) {
                 continue;
             }
             auto query = requests->queries.front();
+            const WORD generation = requests->displayGeneration;
             requests->queries.erase(requests->queries.begin());
             ReleaseSRWLockExclusive(&requests->lock);
             int percent = worker.Read(query.second);
             // 读的时候用户又调过了：读到的是旧值，别拿它把调节条拨回去（排着的设置马上就会生效）
             AcquireSRWLockExclusive(&requests->lock);
-            bool stale = percent >= 0 && requests->sets.count(query.second) != 0;
+            const bool stale = requests->quit || requests->reset || (percent >= 0 && requests->sets.count(query.second));
             ReleaseSRWLockExclusive(&requests->lock);
             if (!stale && IsWindow(query.first))
-                PostMessageW(query.first, WM_APP_BRIGHTNESS, static_cast<WPARAM>(static_cast<INT_PTR>(percent)),
+                PostMessageW(query.first, WM_APP_BRIGHTNESS, MAKEWPARAM(percent, generation),
                              reinterpret_cast<LPARAM>(query.second));
         }
     }  // Worker 在 CoUninitialize 之前释放 WMI 对象
@@ -639,11 +663,17 @@ bool Volume_SetDevice(const std::wstring& id) {
     return SUCCEEDED(hr);
 }
 
+std::optional<int> Brightness_Result(WPARAM data) {
+    // 主线程可能已经处理了 WM_DISPLAYCHANGE，旧数据此时才出队，甚至句柄也已被复用。
+    if (HIWORD(data) != (s_requests ? s_requests->displayGeneration : 0)) return std::nullopt;
+    return static_cast<SHORT>(LOWORD(data));
+}
+
 void Brightness_Query(HWND notify, HMONITOR monitor) {
     Requests* r = EnsureThread();
     if (!r) {
         if (IsWindow(notify))
-            PostMessageW(notify, WM_APP_BRIGHTNESS, static_cast<WPARAM>(-1), reinterpret_cast<LPARAM>(monitor));
+            PostMessageW(notify, WM_APP_BRIGHTNESS, MAKEWPARAM(-1, 0), reinterpret_cast<LPARAM>(monitor));
         return;
     }
     auto query = std::make_pair(notify, monitor);
@@ -660,6 +690,18 @@ void Brightness_Set(HMONITOR monitor, int percent) {
     r->sets[monitor] = std::clamp(percent, 0, 100);
     ReleaseSRWLockExclusive(&r->lock);
     WakeConditionVariable(&r->wake);
+}
+
+void Brightness_DisplayChanged() {
+    if (!s_requests) return;
+    AcquireSRWLockExclusive(&s_requests->lock);
+    // 只丢弃变更前排队的请求。工作线程可能还在读旧显示器，稍后才会处理 reset。
+    s_requests->sets.clear();
+    s_requests->queries.clear();
+    ++s_requests->displayGeneration;
+    s_requests->reset = true;
+    ReleaseSRWLockExclusive(&s_requests->lock);
+    WakeConditionVariable(&s_requests->wake);
 }
 
 void Brightness_Stop() {

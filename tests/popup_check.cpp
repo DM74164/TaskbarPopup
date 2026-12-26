@@ -22,9 +22,11 @@ LONG eventTime = 0;
 int dragImages = 0, dissolves = 0;
 bool dragImageOpen = false;
 UINT lastTimerMs = 0;
+bool failTimer = false;
+bool blockFocus = false;
 bool captureIncludesPanel = false, ordinaryIncludesPanel = false;
 bool taskbarLight = false;
-float monitorScale = 1.0f;
+float fixtureScale = 1.0f;
 HWND fixtureForeground = nullptr, queriedIme = nullptr, toggledIme = nullptr;
 HWND fixtureFocus = nullptr, fixtureFullscreen = nullptr;
 int showCommand = SW_HIDE;
@@ -49,7 +51,7 @@ BOOL WINAPI FixtureMonitorInfo(HMONITOR monitor, LPMONITORINFO info) {
     info->rcWork = {0, 0, 1200, 750};
     return TRUE;
 }
-float FixtureMonitorScale(HMONITOR monitor) { return monitor == kPrimary ? monitorScale : app::MonitorScale(monitor); }
+float FixtureMonitorScale(HMONITOR monitor) { return monitor == kPrimary ? fixtureScale : app::MonitorScale(monitor); }
 HWND WINAPI ForegroundForPopup() { return fixtureForeground; }
 HWND WINAPI FocusForPopup(HWND hwnd) { return std::exchange(fixtureFocus, hwnd); }
 BOOL WINAPI VisibleForPopup(HWND hwnd) { return hwnd == kEdgeForeground || ::IsWindowVisible(hwnd); }
@@ -63,7 +65,7 @@ HWND WINAPI PopupWindowRoot(HWND hwnd, UINT flags) { return popupClickFixture ? 
 int WINAPI TwoMonitors(int metric) { return metric == SM_CMONITORS ? 2 : GetSystemMetrics(metric); }
 UINT_PTR WINAPI FakeTimer(HWND, UINT_PTR id, UINT interval, TIMERPROC) {
     lastTimerMs = interval;
-    return id;
+    return failTimer ? 0 : id;
 }
 BOOL WINAPI CancelTimer(HWND, UINT_PTR) { return TRUE; }
 BOOL WINAPI FixtureClientToScreen(HWND hwnd, LPPOINT point);
@@ -120,7 +122,11 @@ bool PopupThumbAtPoint(HWND hwnd, POINT point) {
     if (popupClickFixture) return hwnd == thumbnailOwner && PtInRect(&thumbnailBounds, point);
     return Thumb_ContainsPoint(hwnd, point);
 }
-void ActivatePopupForCheck(HWND hwnd) { fixtureForeground = hwnd; }
+void ActivatePopupForCheck(HWND hwnd) { if (!blockFocus) fixtureForeground = hwnd; }
+BOOL WINAPI RequestForeground(HWND hwnd) {
+    ActivatePopupForCheck(hwnd);
+    return !blockFocus;
+}
 bool FullscreenForPopup(HWND hwnd) { return hwnd && (hwnd == fixtureFullscreen || IsFullscreenApp(hwnd)); }
 void KeepTaskbarHidden() {}
 void RecordWinTap(DWORD vk) { taps.push_back(vk); }
@@ -177,6 +183,7 @@ void EndDragImage(bool dissolve) {
 #define Hook_WatchPopupClicks RecordPopupClickWatch
 #define Thumb_ContainsPoint PopupThumbAtPoint
 #define ForceForeground ActivatePopupForCheck
+#define SetForegroundWindow RequestForeground
 #define IsFullscreenApp FullscreenForPopup
 #define GetSystemMetrics TwoMonitors
 #define SetTimer FakeTimer
@@ -197,6 +204,7 @@ void EndDragImage(bool dissolve) {
 #define ReleaseCapture FixtureReleaseCapture
 #define GetMessageTime FixtureMessageTime
 #define GetKeyState FixtureKeyState
+#define GetAsyncKeyState FixtureKeyState
 #define SetCursor FixtureCursor
 #define ShowWindow FixtureShowWindow
 #define PostMessageW FixturePostMessage
@@ -226,6 +234,7 @@ void EndDragImage(bool dissolve) {
 #undef PostMessageW
 #undef ShowWindow
 #undef SetCursor
+#undef GetAsyncKeyState
 #undef GetKeyState
 #undef GetMessageTime
 #undef ReleaseCapture
@@ -247,6 +256,7 @@ void EndDragImage(bool dissolve) {
 #undef GetSystemMetrics
 #undef IsFullscreenApp
 #undef ForceForeground
+#undef SetForegroundWindow
 #undef Thumb_ContainsPoint
 #undef Hook_WatchPopupClicks
 #undef GetAncestor
@@ -369,7 +379,7 @@ void CheckPanelHostSettings(Checks& checks) {
 
     s_framePosted = false;
     s_drag = kVolumeTrack;
-    monitorScale = 1.5f;
+    fixtureScale = 1.5f;
     taskbarVisible = true;
     PanelProc(s_hwnd, WM_DPICHANGED, MAKEWPARAM(144, 144), 0);
     ApplyPanelDpi();
@@ -431,6 +441,8 @@ void CheckEdgeFilter(Checks& checks) {
     auto showOnEdge = [&] {
         s_open = true;
         s_anim = Anim::Showing;
+        s_refocused = s_hideAlone = false;
+        s_shownAt = NowMs() - 5;
         fixtureFocus = nullptr;
         fixtureForeground = s_prevForeground = kEdgeForeground;
         ShowPanelWindow(false, true);
@@ -440,6 +452,12 @@ void CheckEdgeFilter(Checks& checks) {
                   "a bar with a window list accepts keyboard input from edge reveal");
     PanelProc(s_hwnd, WM_ACTIVATE, WA_ACTIVE, reinterpret_cast<LPARAM>(kEdgeForeground));
     checks.Expect(s_hoverOpen, "giving focus alone keeps mouse-away dismissal armed");
+    fixtureForeground = kEdgeForeground;
+    PanelProc(s_hwnd, WM_ACTIVATE, WA_INACTIVE, reinterpret_cast<LPARAM>(kEdgeForeground));
+    checks.Expect(s_open && s_refocused && s_hoverOpen && lastTimerMs == kRefocusDelayMs,
+                  "a brief focus bounce right after edge reveal retries focus instead of dismissing in 5ms");
+    PanelProc(s_hwnd, WM_TIMER, kTimerRefocus, 0);
+    checks.Expect(s_open && fixtureForeground == s_hwnd && s_hoverOpen, "the retry recovers focus without pinning the bar");
     PanelProc(s_hwnd, WM_CHAR, L'中', 0);
     checks.Expect(s_filter == L"中" && s_items.size() == 1 && s_items.front().title == editor.title && !s_hoverOpen,
                   "committed search text filters immediately and keeps the bar open");
@@ -456,6 +474,25 @@ void CheckEdgeFilter(Checks& checks) {
                   "leaving an unused edge bar closes only that bar and returns focus");
     fixtureCursorPos.reset();
 
+    showOnEdge();
+    fixtureForeground = kEdgeForeground;
+    PanelProc(s_hwnd, WM_TIMER, kTimerRefocus, 0);
+    checks.Expect(s_open && fixtureForeground == kEdgeForeground, "an old retry cannot activate a newly opened bar");
+    failTimer = true;
+    PanelProc(s_hwnd, WM_ACTIVATE, WA_INACTIVE, reinterpret_cast<LPARAM>(kEdgeForeground));
+    failTimer = false;
+    checks.Expect(!s_open && s_hideAlone, "if a retry cannot be scheduled the edge bar still dismisses");
+
+    showOnEdge();
+    fixtureForeground = kEdgeForeground;
+    PanelProc(s_hwnd, WM_ACTIVATE, WA_INACTIVE, reinterpret_cast<LPARAM>(kEdgeForeground));
+    blockFocus = true;
+    s_panels[1].v_s_open = true;
+    PanelProc(s_hwnd, WM_TIMER, kTimerRefocus, 0);
+    checks.Expect(!s_open && s_hideAlone && s_panels[1].v_s_open, "a failed retry closes only the edge bar");
+    s_panels[1].v_s_open = false;
+    blockFocus = false;
+
     s_edge = kEdgeLeft;
     showOnEdge();
     checks.Expect(showCommand == SW_SHOWNOACTIVATE && fixtureForeground == kEdgeForeground && !fixtureFocus,
@@ -470,6 +507,7 @@ void CheckEdgeFilter(Checks& checks) {
                   "edge reveal cannot take focus from a fullscreen app");
     checks.Expect(PanelProc(s_hwnd, WM_MOUSEACTIVATE, 0, MAKELPARAM(HTCLIENT, WM_LBUTTONDOWN)) == MA_NOACTIVATE,
                   "a click on the secondary panel is delivered without deactivating the fullscreen window");
+    s_refocused = true;  // 前台在已安排重试之后切到全屏应用
     PanelProc(s_hwnd, WM_TIMER, kTimerRefocus, 0);
     checks.Expect(!s_open && fixtureForeground == kEdgeForeground, "a delayed focus retry yields to the fullscreen window");
     fixtureFullscreen = nullptr;
@@ -521,6 +559,12 @@ void CheckPopupDismiss(Checks& checks) {
     Popup_OnMouseDown(screen, clickTime);
     checks.Expect(!s_open && !s_panels[1].v_s_open && !s_panels[2].v_s_open && !watchingPopupClicks,
                   "a click outside closes all bars even when the foreground stays in another app");
+
+    s_open = true;
+    s_anim = Anim::Showing;
+    s_shownTick = GetTickCount64();
+    Popup_OnMouseDown(screen, static_cast<DWORD>(s_shownTick) + 5);
+    checks.Expect(!s_open, "a small positive tick skew in mouse hook timestamps still dismisses the panel");
 
     s_open = true;
     s_anim = Anim::Showing;
@@ -599,6 +643,36 @@ void CheckGlassLive(Checks& checks) {
     const RECT expected{s_pos.x + 24, s_pos.y + 24, s_pos.x + 148, s_pos.y + 734};
     checks.Expect(EqualRect(&shot, &expected),
                   "live capture on a negative-origin monitor covers the glass and skips the side title canvas");
+
+    Glass acrylic;
+    acrylic.SetStyle(kGlassWin11);
+    acrylic.SetLight(true);
+    acrylic.SetTint(true, RGB(255, 255, 255));
+    acrylic.SetScale(1.0f);
+    GlassShot whiteBg;
+    whiteBg.area = {0, 0, 80, 60};
+    whiteBg.w = 80;
+    whiteBg.h = 60;
+    whiteBg.raw.assign(80 * 60, 0xFFFFFFFF);
+    whiteBg.blur = whiteBg.raw;
+    acrylic.Adopt(std::move(whiteBg), 1.0f);
+    std::vector<DWORD> rendered(64 * 48, 0x12345678u);
+    acrylic.Prepare(0, 48, RectF(0, 0, 0, 48), 8.0f);
+    acrylic.Render(rendered.data(), {0, 0}, 0, 0);
+    acrylic.SetScale(0);
+    acrylic.Prepare(64, 48, RectF(8, 8, 48, 32), 8.0f);
+    acrylic.Render(rendered.data(), {0, 0}, 0, 0);
+    checks.Expect(std::all_of(rendered.begin(), rendered.end(), [](DWORD px) { return px == 0x12345678u; }),
+                  "zero width or scale cannot produce a drawable texture");
+    acrylic.SetScale(1);
+    acrylic.Prepare(64, 48, RectF(8, 8, 48, 32), 8.0f);
+    acrylic.Render(rendered.data(), {0, 0}, 0, 0);
+    checks.Expect(rendered[24 * 64 + 32] >> 24 == 255, "a valid panel recovers after rejected dimensions");
+    const bool validPremult = std::all_of(rendered.begin(), rendered.end(), [](DWORD px) {
+        const DWORD a = px >> 24;
+        return ((px >> 16) & 0xFF) <= a && ((px >> 8) & 0xFF) <= a && (px & 0xFF) <= a;
+    });
+    checks.Expect(validPremult, "Win11 acrylic grain preserves premultiplied RGB <= A invariant");
 }
 
 void CheckDiagnosticSummary(Checks& checks) {

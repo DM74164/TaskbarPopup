@@ -28,4 +28,8 @@ void CheckThumbnailDpi(Checks& checks) {
             }
         }
     }
+    const RECT tiny{100, 200, 140, 230};
+    const POINT clamped = FramePosition(kThumbAbove, {120, 210}, tiny, {300, 200});
+    checks.Expect(clamped.x == tiny.left && clamped.y == tiny.top,
+                  "FramePosition clamps oversized frames cleanly without inverted clamp bounds");
 }

@@ -107,6 +107,13 @@ void CheckSettingsPages(Checks& checks) {
 
 void CheckSettingsTransfer(Checks& checks) {
     using namespace app;
+    ModuleSet layout;
+    checks.Expect(ParseModuleSetText(L"show=;free=640,48|windows:2.5,3,120,42", layout) && layout.free &&
+                      layout.box[kModWindows].x == 2.5f && layout.freeScale == g_settings.iconSize,
+                  "legacy free layouts still allow omitted scale and fractional coordinates");
+    checks.Expect(ParseModuleSetText(L"show=;free=640,48,110|tray:0,0,1e30,20|windows:0,0,120,42", layout) &&
+                      layout.freeScale == 110 && layout.box[kModTray].w == 0 && layout.box[kModWindows].w == 120,
+                  "out-of-range layout boxes are ignored without discarding valid neighbors");
     namespace fs = std::filesystem;
     const fs::path data = fs::temp_directory_path() /
                           (L"TaskbarPopup-transfer-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
@@ -120,6 +127,8 @@ void CheckSettingsTransfer(Checks& checks) {
     const fs::path oversized = data / L"oversized.ini";
     g_settings = Settings{};
     g_settings.autoHideOnFullscreen = false;
+    g_settings.keepFloatsOnTop = false;
+    g_settings.flashAlert = false;
     g_settings.checkUpdates = false;
     for (auto& modules : g_settings.modules) modules.media = false;
     g_settings.iconSize = 110;

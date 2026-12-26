@@ -11,7 +11,7 @@ const HMONITOR kSecondary = reinterpret_cast<HMONITOR>(0x2022);
 constexpr RECT kPrimaryBounds{0, 0, 1920, 1080};
 constexpr RECT kSecondaryBounds{-2560, -100, 0, 1340};
 constexpr RECT kRestored{120, 120, 800, 600};
-HWND foreground;
+HWND fixtureForeground;
 
 struct Window {
     HWND handle;
@@ -37,8 +37,9 @@ BOOL WINAPI Enumerate(WNDENUMPROC each, LPARAM param) {
     return TRUE;
 }
 
-HWND WINAPI Foreground() { return foreground; }
+HWND WINAPI Foreground() { return fixtureForeground; }
 HWND WINAPI NoExplorer(LPCWSTR, LPCWSTR) { return nullptr; }
+HWND WINAPI NoSecondaryTaskbar(HWND, HWND, LPCWSTR, LPCWSTR) { return nullptr; }
 BOOL WINAPI NoZoomOrMinimize(HWND) { return FALSE; }
 BOOL WINAPI Visible(HWND hwnd) {
     auto* window = WindowData(hwnd);
@@ -73,6 +74,7 @@ bool Eligible(HWND hwnd, bool requireTitle) {
 #define EnumWindows Enumerate
 #define GetForegroundWindow Foreground
 #define FindWindowW NoExplorer
+#define FindWindowExW NoSecondaryTaskbar
 #define IsZoomed NoZoomOrMinimize
 #define IsIconic NoZoomOrMinimize
 #define IsWindowVisible Visible
@@ -91,11 +93,28 @@ bool Eligible(HWND hwnd, bool requireTitle) {
 #undef IsIconic
 #undef IsZoomed
 #undef FindWindowW
+#undef FindWindowExW
 #undef GetForegroundWindow
 #undef EnumWindows
 
 void CheckFullscreen(Checks& checks) {
     using namespace app;
+    for (UINT_PTR i = 1; i <= 32; ++i) RecordEverHidden(reinterpret_cast<HWND>(i));
+    RecordEverHidden(kFirst);
+    RecordEverHidden(kFirst);
+    checks.Expect(WasEverHidden(kFirst) && !WasEverHidden(kSecond) && s_everHidden.size() == 33,
+                  "restoration still tracks new handles after many Explorer restarts");
+    Stretched item{};
+    {
+        RestoreWrite guard;
+        s_stretched.push_back({kFirst, kPrimary, {}, kPrimaryBounds});
+        checks.Expect(!ReadStretched(0, item) && WasEverHidden(kSecond),
+                      "crash recovery never waits for a writer and favors showing the taskbar");
+        s_everHidden.clear();
+    }
+    checks.Expect(ReadStretched(0, item) && item.hwnd == kFirst && !ReadStretched(1, item),
+                  "only complete stretch records are returned outside a write");
+    s_stretched.clear();
     StuckRectsSettings savedTaskbar{};
     savedTaskbar[0] = static_cast<BYTE>(savedTaskbar.size());
     savedTaskbar[8] = ABS_AUTOHIDE | ABS_ALWAYSONTOP;
@@ -121,10 +140,10 @@ void CheckFullscreen(Checks& checks) {
                   "auto-hide sync leaves settings alone when account verification fails");
 
     g_settings = Settings{};
-    foreground = kFirst;
+    fixtureForeground = kFirst;
     EvaluateNow(true);
     checks.Expect(s_targetWindow == kFirst && s_targetMonitor == kPrimary, "first full-screen window owns the primary taskbar");
-    foreground = kSecond;
+    fixtureForeground = kSecond;
     EvaluateNow(true);
     checks.Expect(s_targetWindow == kSecond, "the front full-screen window becomes the active target");
     WindowData(kSecond)->bounds = kRestored;
@@ -132,7 +151,7 @@ void CheckFullscreen(Checks& checks) {
     checks.Expect(s_targetWindow == kFirst && s_targetMonitor == kPrimary,
                   "restoring the upper window selects the titleless full-screen window below it on the same monitor");
 
-    foreground = kSide;
+    fixtureForeground = kSide;
     WindowData(kSide)->bounds = {-2200, 100, -1200, 650};
     EvaluateNow(true);
     checks.Expect(s_targetWindow == kFirst && s_targetMonitor == kPrimary,

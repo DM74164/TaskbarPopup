@@ -99,5 +99,10 @@ void CheckPopupMouseHook(Checks& checks) {
     s_press.vk = VK_RBUTTON;
     checks.Expect(send(WM_RBUTTONDOWN) == 1 && messages.empty() && passedMouseEvents == 5,
                   "a press reserved for a mouse shortcut is not reported as an outside click");
+    s_bindTimer = 14;
+    TakeBindings();
+    OnBindTimer(nullptr, WM_TIMER, 14, 0);
+    checks.Expect(s_press.state == Press::Idle && !s_bindTimer && messages.empty(),
+                  "reloading bindings clears the press and ignores a stale hold timer");
     Hook_WatchPopupClicks(false);
 }

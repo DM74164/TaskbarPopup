@@ -114,6 +114,7 @@ bool CreateGlow(HMONITOR monitor, Glow& g) {
     int span = horizontal ? m.right - m.left : m.bottom - m.top;
     int length = std::min(span, std::max(static_cast<int>(240 * scale), span * 2 / 5));
     int thick = std::max(4, static_cast<int>(std::lround(12 * scale)));
+    if (span <= 0 || length <= 0) return false;
     int start = (horizontal ? m.left : m.top) + (span - length) / 2;
     switch (edge) {
         case ABE_TOP: g.rect = {start, m.top, start + length, m.top + thick}; break;
@@ -122,6 +123,7 @@ bool CreateGlow(HMONITOR monitor, Glow& g) {
         default: g.rect = {start, m.bottom - thick, start + length, m.bottom}; break;
     }
     int w = g.rect.right - g.rect.left, h = g.rect.bottom - g.rect.top;
+    if (w <= 0 || h <= 0) return false;
 
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -132,12 +134,24 @@ bool CreateGlow(HMONITOR monitor, Glow& g) {
     bi.bmiHeader.biCompression = BI_RGB;
     void* bits = nullptr;
     g.bitmap = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!g.bitmap) return false;
+    if (!g.bitmap || !bits) {
+        DestroyGlow(g);
+        return false;
+    }
     g.dc = CreateCompatibleDC(nullptr);
+    if (!g.dc) {
+        DestroyGlow(g);
+        return false;
+    }
     g.old = SelectObject(g.dc, g.bitmap);
+    if (!g.old || g.old == HGDI_ERROR) {
+        g.old = nullptr;
+        DestroyGlow(g);
+        return false;
+    }
     // 橙色（和任务栏上闪烁的按钮一个颜色），预乘过的 BGRA
     auto* px = static_cast<DWORD*>(bits);
-    float core = 2.5f * scale, fade = length * 0.25f;
+    float core = 2.5f * scale, fade = std::max(1.0f, length * 0.25f);
     for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
             int along = horizontal ? x : y;
@@ -185,6 +199,7 @@ std::vector<HMONITOR> WantedGlows() {
     HWND fg = GetForegroundWindow();
     HMONITOR fullscreen = IsFullscreenApp(fg) ? MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) : nullptr;
     for (HWND h : s_urgent) {
+        if (!IsWindow(h)) continue;
         HMONITOR m = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
         if (m == popup || m == fullscreen || std::find(want.begin(), want.end(), m) != want.end() || Taskbar_IsShownOn(m))
             continue;

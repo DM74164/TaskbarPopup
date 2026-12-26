@@ -134,16 +134,20 @@ bool OnScreen(HWND taskbar, RECT& r) {
 // 横着的任务栏上下滑，竖着的左右滑，朝离它最近的屏幕边缘滑出去
 void SetDirection(Slide& s) {
     MONITORINFO mi = {sizeof(mi)};
-    GetMonitorInfoW(MonitorFromRect(&s.rect, MONITOR_DEFAULTTONEAREST), &mi);
-    const RECT& m = mi.rcMonitor;
     s.dx = s.dy = 0;
+    if (!GetMonitorInfoW(MonitorFromRect(&s.rect, MONITOR_DEFAULTTONEAREST), &mi)) {
+        if (s.w >= s.h) s.dy = 1;
+        else s.dx = 1;
+        return;
+    }
+    const RECT& m = mi.rcMonitor;
     if (s.w >= s.h) s.dy = (s.rect.top - m.top < m.bottom - s.rect.bottom) ? -1 : 1;
     else s.dx = (s.rect.left - m.left < m.right - s.rect.right) ? -1 : 1;
 }
 
 bool CaptureImage(Slide& s) {
     std::vector<DWORD> pixels;
-    if (!CaptureScreen(s.rect, pixels)) return false;
+    if (s.w <= 0 || s.h <= 0 || !CaptureScreen(s.rect, pixels)) return false;
     int bw = s.dx ? 2 * s.w : s.w, bh = s.dy ? 2 * s.h : s.h;
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -154,7 +158,17 @@ bool CaptureImage(Slide& s) {
     bi.bmiHeader.biCompression = BI_RGB;
     void* bits = nullptr;
     HBITMAP bmp = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!bmp) return false;
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        return false;
+    }
+    HDC dc = CreateCompatibleDC(nullptr);
+    HGDIOBJ old = dc ? SelectObject(dc, bmp) : nullptr;
+    if (!dc || !old || old == HGDI_ERROR) {
+        if (dc) DeleteDC(dc);
+        DeleteObject(bmp);
+        return false;
+    }
     DWORD* dst = static_cast<DWORD*>(bits);
     std::fill(dst, dst + static_cast<size_t>(bw) * bh, 0);
     int ox = s.dx > 0 ? s.w : 0, oy = s.dy > 0 ? s.h : 0;
@@ -162,9 +176,9 @@ bool CaptureImage(Slide& s) {
         memcpy(dst + static_cast<size_t>(oy + y) * bw + ox, &pixels[static_cast<size_t>(y) * s.w], s.w * 4);
 
     ReleaseImage(s);
-    s.dc = CreateCompatibleDC(nullptr);
+    s.dc = dc;
     s.bitmap = bmp;
-    s.oldBitmap = SelectObject(s.dc, bmp);
+    s.oldBitmap = old;
     return true;
 }
 

@@ -9,6 +9,8 @@
 
 #include "common.h"
 
+#include <atomic>
+
 namespace app {
 
 #ifndef TP_FAKE_RADIOS
@@ -85,6 +87,7 @@ struct Shared {
 // 这两个只在主线程上读写
 Shared* s_shared = nullptr;
 HANDLE s_thread = nullptr;
+std::atomic<bool> s_stopping{false};
 
 #ifdef TP_FAKE_RADIOS
 // 测试时可以用 -DTP_FAKE_RADIOS 假装有 Wi-Fi 和蓝牙（在没有这些设备的环境里看界面）：
@@ -130,7 +133,8 @@ bool Await(IInspectable* operation, DWORD timeoutMs) {
     if (FAILED(operation->QueryInterface(kIidAsyncInfo, reinterpret_cast<void**>(&info)))) return false;
     DWORD start = GetTickCount();
     int status = kAsyncStarted;
-    while (SUCCEEDED(info->get_Status(&status)) && status == kAsyncStarted && GetTickCount() - start < timeoutMs)
+    while (SUCCEEDED(info->get_Status(&status)) && status == kAsyncStarted && !s_stopping &&
+           GetTickCount() - start < timeoutMs)
         Sleep(15);
     if (status == kAsyncStarted) info->Cancel();
     info->Release();
@@ -143,7 +147,7 @@ class Backend {
 public:
     explicit Backend(bool comReady) {
         if (!comReady) return;
-        HMODULE combase = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        static HMODULE combase = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!combase) return;
         using GetFactoryFn = HRESULT(WINAPI*)(HSTRING, REFIID, void**);
         using CreateStringFn = HRESULT(WINAPI*)(LPCWSTR, UINT32, HSTRING*);
@@ -366,6 +370,7 @@ DWORD WINAPI RadiosThread(LPVOID param) {
 
 Shared* EnsureThread() {
     if (s_thread) return s_shared;
+    s_stopping = false;
     auto* shared = new Shared;
     HANDLE thread = CreateThread(nullptr, 0, RadiosThread, shared, 0, nullptr);
     if (!thread) {
@@ -416,6 +421,7 @@ RadioInfo Radios_Get(int radio) {
 
 void Radios_Stop() {
     if (!s_thread) return;
+    s_stopping = true;
     AcquireSRWLockExclusive(&s_shared->lock);
     s_shared->quit = true;
     ReleaseSRWLockExclusive(&s_shared->lock);

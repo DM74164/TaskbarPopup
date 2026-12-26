@@ -25,6 +25,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -164,7 +165,6 @@ struct Settings {
     bool popupPerScreen = false;        // 每块屏幕分别设置位置和对齐（screens），没设过的屏幕用上面两项
     std::vector<ScreenPlace> screens;
     int language = kLangSystem;     // 界面语言，见 Language
-    bool debugLog = false;       // 诊断日志
     bool runAsAdmin = false;     // 以管理员身份运行（管理员权限的程序、游戏里也能长按 Win）
     bool checkUpdates = false;   // 自动检查更新
     bool keepFloatsOnTop = true; // 点全屏（最大化）的窗口时，浮在上面的小窗口不被盖住
@@ -226,6 +226,8 @@ inline int DefaultPopupRadius(int style) { return style == kGlassWin11 ? 8 : 22;
 extern HINSTANCE g_instance;
 extern HWND g_mainWnd;  // 隐藏的主消息窗口，托盘和计时器都挂在它上面
 extern Settings g_settings;
+extern std::atomic<bool> g_debugLog;  // 诊断开关由主线程修改，后台线程也要读
+bool WaitForGraphicsThread(HANDLE thread, DWORD ms);  // 主线程收尾时用，超时则让 GDI+ 存活到进程结束
 // 底部、侧边随便哪一份开着这一项（托盘、媒体这些在后台读的，有一份要就得读）
 inline bool AnyModuleSet(bool ModuleSet::*item) {
     for (const ModuleSet& mods : g_settings.modules)
@@ -235,6 +237,12 @@ inline bool AnyModuleSet(bool ModuleSet::*item) {
 
 std::wstring SettingsDir();
 std::wstring SettingsFile();  // SettingsDir() 下的 settings.ini
+struct SettingsFileGuard {    // 串行化跨线程对 settings.ini 的读写、转码与导入替换
+    SettingsFileGuard();
+    ~SettingsFileGuard();
+    SettingsFileGuard(const SettingsFileGuard&) = delete;
+    SettingsFileGuard& operator=(const SettingsFileGuard&) = delete;
+};
 void EnsureUnicodeIni();      // 写 settings.ini 之前调用：保证它是 UTF-16 编码
 void LoadSettings();
 void SaveSettings();
@@ -389,6 +397,8 @@ void LaunchApp(const std::wstring& target);
 void ReadShortcut(const std::wstring& path, std::wstring& exePath, std::wstring& aumid);  // 读 .lnk，原样大小写
 
 // ---------------- 以管理员身份运行（elevation.cpp） ----------------
+std::wstring TokenUserSid(HANDLE token);  // 读取失败时返回空字符串
+std::wstring CurrentExePath();            // 读取失败或被截断时返回空字符串
 constexpr wchar_t kRestartArg[] = L"--restart";  // 重新启动的新实例：等旧实例退出后再运行
 bool IsElevated();
 bool RunsAboveUs(HWND hwnd);  // 窗口所在进程的权限比本程序高（本程序的键盘钩子收不到它里面的按键）
@@ -495,7 +505,8 @@ bool Tray_MenuShowing();
 void Tray_ShowHidden();                 // 展开系统的“隐藏的图标”
 bool Tray_Busy();                       // 还在系统托盘里找、点
 bool Tray_IsCurrentCleanup(WPARAM serial);
-void Tray_RepairVeil();                 // 点托盘图标时调透明的任务栏、隐藏的图标没放回（崩溃、被结束）：放回来
+void Tray_RepairVeil(bool quiet = false);  // 点托盘图标时调透明的任务栏、隐藏的图标没放回（崩溃、被结束）：放回来
+void Tray_Stop();                          // 退出前停掉后台托盘扫描线程，避免关闭 GDI+ 后继续解码图标
 
 // ---------------- 迷你任务栏 ----------------
 void Popup_Init();
@@ -607,10 +618,12 @@ std::vector<AudioDevice> Volume_Devices();          // 启用着的播放设备�
 bool Volume_SetDevice(const std::wstring& id);      // 设成默认播放设备（和系统“选择声音输出”一样，通话也用它）
 
 // 亮度：笔记本内屏走 WMI，外接显示器走 DDC/CI。这两种都慢，所以放在后台线程上做，
-// 查询结果用 PostMessage(notify, WM_APP_BRIGHTNESS, 百分比 0~100（不支持时为 -1）, (LPARAM)monitor) 发回
+// WM_APP_BRIGHTNESS 的 lParam 是显示器，wParam 由 Brightness_Result 验证并解码。
 constexpr UINT WM_APP_BRIGHTNESS = WM_APP + 30;
+std::optional<int> Brightness_Result(WPARAM data);  // 已换屏返回空，当前屏返回 0~100 或 -1（不支持）
 void Brightness_Query(HWND notify, HMONITOR monitor);
 void Brightness_Set(HMONITOR monitor, int percent);  // 拖动时连续调用，只执行最新的一次
+void Brightness_DisplayChanged();                    // 屏幕变了：丢弃按 HMONITOR 缓存的方案和 DDC 范围
 void Brightness_Stop();                              // 退出前结束后台线程
 
 // ---------------- Wi-Fi 和蓝牙（radios.cpp）----------------
@@ -854,7 +867,7 @@ void AddRoundRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, float ra
 std::shared_ptr<Gdiplus::Bitmap> BitmapFromIcon(HICON hIcon);
 double NowMs();        // 高精度时钟，毫秒
 DWORD WindowsBuild();  // 系统的内部版本号（Win10 2004 是 19041，Win11 从 22000 起），取不到时为 0
-// 诊断日志：g_settings.debugLog 打开时追加一行到 SettingsDir() 下的 debug.log，可以在任何线程上调用
+// 诊断日志：g_debugLog 打开时追加一行到 SettingsDir() 下的 debug.log，可以在任何线程上调用
 void Log(const wchar_t* format, ...);
 void DiagnosticNote(std::wstring text);  // 主线程记录短事件，只传操作名和运行状态
 void DiagnosticPopupState(bool open);

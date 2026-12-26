@@ -169,7 +169,9 @@ bool Await(IInspectable* operation, DWORD timeoutMs, bool* timedOut = nullptr) {
     if (FAILED(operation->QueryInterface(kIidAsyncInfo, reinterpret_cast<void**>(&info)))) return false;
     DWORD start = GetTickCount();
     int status = kAsyncStarted;
-    while (SUCCEEDED(info->get_Status(&status)) && status == kAsyncStarted && GetTickCount() - start < timeoutMs) Sleep(10);
+    while (SUCCEEDED(info->get_Status(&status)) && status == kAsyncStarted && !s_stopping &&
+           GetTickCount() - start < timeoutMs)
+        Sleep(10);
     if (status == kAsyncStarted) {
         info->Cancel();
         if (timedOut) *timedOut = true;
@@ -233,7 +235,7 @@ public:
     // 拿媒体会话管理器；没拿到的话线程过一会儿再调
     void Init() {
         if (m_manager) return;
-        HMODULE combase = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        static HMODULE combase = LoadLibraryExW(L"combase.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!combase) return;
         using GetFactoryFn = HRESULT(WINAPI*)(HSTRING, REFIID, void**);
         using CreateStringFn = HRESULT(WINAPI*)(LPCWSTR, UINT32, HSTRING*);
@@ -247,7 +249,8 @@ public:
             reinterpret_cast<void*>(GetProcAddress(combase, "WindowsGetStringRawBuffer")));
         if (!getFactory || !createString || !m_deleteString || !m_rawBuffer) return;
         // WinRT 的流转成 IStream 给 GDI+ 解封面（Win8 起才有）
-        if (HMODULE shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32))
+        static HMODULE shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (shcore)
             m_streamOver = reinterpret_cast<StreamOverFn>(
                 reinterpret_cast<void*>(GetProcAddress(shcore, "CreateStreamOverRandomAccessStream")));
         const wchar_t kClass[] = L"Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager";
@@ -477,6 +480,7 @@ DWORD WINAPI MediaThread(LPVOID param) {
 
 Shared* EnsureThread() {
     if (s_thread) return s_shared;
+    s_stopping = false;
     auto* shared = new Shared;
     HANDLE thread = CreateThread(nullptr, 0, MediaThread, shared, 0, nullptr);
     if (!thread) {
@@ -539,7 +543,7 @@ void Media_Stop() {
     ReleaseSRWLockExclusive(&s_shared->lock);
     WakeConditionVariable(&s_shared->wake);
     // 卡在系统调用里的话不等了：进程马上就结束
-    if (WaitForSingleObject(s_thread, kStopWaitMs) == WAIT_OBJECT_0) delete s_shared;
+    if (WaitForGraphicsThread(s_thread, kStopWaitMs)) delete s_shared;
     CloseHandle(s_thread);
     s_thread = nullptr;
     s_shared = nullptr;

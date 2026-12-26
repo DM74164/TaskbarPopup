@@ -258,12 +258,12 @@ namespace {
 
 // r 在 from 里的位置换到 to 里：中心在差不多的相对位置，大小不变（放不下就缩小），整个放进 to
 RECT MapRect(const RECT& r, const RECT& from, const RECT& to) {
-    LONG tw = to.right - to.left, th = to.bottom - to.top;
-    LONG w = std::min(r.right - r.left, tw), h = std::min(r.bottom - r.top, th);
+    LONG tw = std::max(0L, to.right - to.left), th = std::max(0L, to.bottom - to.top);
+    LONG w = std::clamp(r.right - r.left, 0L, tw), h = std::clamp(r.bottom - r.top, 0L, th);
     double rx = ((r.left + r.right) / 2.0 - from.left) / std::max(1L, from.right - from.left);
     double ry = ((r.top + r.bottom) / 2.0 - from.top) / std::max(1L, from.bottom - from.top);
-    LONG left = std::clamp(to.left + static_cast<LONG>(std::lround(rx * tw - w / 2.0)), to.left, to.right - w);
-    LONG top = std::clamp(to.top + static_cast<LONG>(std::lround(ry * th - h / 2.0)), to.top, to.bottom - h);
+    LONG left = std::clamp(to.left + static_cast<LONG>(std::lround(rx * tw - w / 2.0)), to.left, std::max(to.left, to.right - w));
+    LONG top = std::clamp(to.top + static_cast<LONG>(std::lround(ry * th - h / 2.0)), to.top, std::max(to.top, to.bottom - h));
     return {left, top, left + w, top + h};
 }
 
@@ -349,7 +349,7 @@ std::shared_ptr<Gdiplus::Bitmap> BitmapFromIcon(HICON hIcon) {
 
     std::shared_ptr<Gdiplus::Bitmap> result;
     BITMAP bm = {};
-    if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm)) {
+    if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
         int w = bm.bmWidth, h = bm.bmHeight;
         BITMAPINFO bi = {};
         bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -361,25 +361,30 @@ std::shared_ptr<Gdiplus::Bitmap> BitmapFromIcon(HICON hIcon) {
 
         std::vector<DWORD> px(static_cast<size_t>(w) * h);
         HDC dc = GetDC(nullptr);
-        GetDIBits(dc, ii.hbmColor, 0, h, px.data(), &bi, DIB_RGB_COLORS);
-
-        bool hasAlpha = std::any_of(px.begin(), px.end(), [](DWORD p) { return (p & 0xFF000000) != 0; });
-        if (!hasAlpha) {
-            // 老式图标没有 alpha，用掩码决定透明区域
-            std::vector<DWORD> mask(px.size(), 0);
-            if (ii.hbmMask) GetDIBits(dc, ii.hbmMask, 0, h, mask.data(), &bi, DIB_RGB_COLORS);
-            for (size_t i = 0; i < px.size(); ++i) px[i] = (mask[i] & 0x00FFFFFF) ? 0 : (px[i] | 0xFF000000);
+        bool gotBits = dc && GetDIBits(dc, ii.hbmColor, 0, h, px.data(), &bi, DIB_RGB_COLORS) > 0;
+        if (gotBits) {
+            bool hasAlpha = std::any_of(px.begin(), px.end(), [](DWORD p) { return (p & 0xFF000000) != 0; });
+            if (!hasAlpha) {
+                // 老式图标没有 alpha，用掩码决定透明区域
+                std::vector<DWORD> mask(px.size(), 0);
+                if (ii.hbmMask) GetDIBits(dc, ii.hbmMask, 0, h, mask.data(), &bi, DIB_RGB_COLORS);
+                for (size_t i = 0; i < px.size(); ++i) px[i] = (mask[i] & 0x00FFFFFF) ? 0 : (px[i] | 0xFF000000);
+            }
         }
-        ReleaseDC(nullptr, dc);
+        if (dc) ReleaseDC(nullptr, dc);
 
-        auto bmp = std::make_shared<Gdiplus::Bitmap>(w, h, PixelFormat32bppARGB);
-        Gdiplus::Rect rect(0, 0, w, h);
-        Gdiplus::BitmapData data;
-        if (bmp->LockBits(&rect, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &data) == Gdiplus::Ok) {
-            for (int y = 0; y < h; ++y)
-                memcpy(static_cast<BYTE*>(data.Scan0) + y * data.Stride, &px[static_cast<size_t>(y) * w], w * 4);
-            bmp->UnlockBits(&data);
-            result = bmp;
+        if (gotBits) {
+            auto bmp = std::make_shared<Gdiplus::Bitmap>(w, h, PixelFormat32bppARGB);
+            Gdiplus::Rect rect(0, 0, w, h);
+            Gdiplus::BitmapData data;
+            if (bmp->LockBits(&rect, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &data) == Gdiplus::Ok) {
+                for (int y = 0; y < h; ++y)
+                    memcpy(static_cast<BYTE*>(data.Scan0) + y * data.Stride, &px[static_cast<size_t>(y) * w], w * 4);
+                bmp->UnlockBits(&data);
+                result = bmp;
+            }
+        } else {
+            result.reset(Gdiplus::Bitmap::FromHICON(hIcon));
         }
     } else {
         // 单色图标
@@ -417,11 +422,11 @@ DWORD WindowsBuild() {
 std::wstring LogFile() { return SettingsDir() + L"\\debug.log"; }
 
 void Log(const wchar_t* format, ...) {
-    if (!g_settings.debugLog) return;
-    wchar_t text[1024];
+    if (!g_debugLog) return;
+    wchar_t text[1024] = {};
     va_list args;
     va_start(args, format);
-    vswprintf(text, ARRAYSIZE(text), format, args);
+    if (vswprintf(text, ARRAYSIZE(text), format, args) < 0) text[0] = L'\0';
     va_end(args);
     text[ARRAYSIZE(text) - 1] = L'\0';
 

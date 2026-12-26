@@ -68,6 +68,7 @@ int Height(const RECT& rect) { return rect.bottom - rect.top; }
 
 void FillColor(HDC dc, const RECT& rect, COLORREF color) {
     HBRUSH brush = CreateSolidBrush(color);
+    if (!brush) return;
     FillRect(dc, &rect, brush);
     DeleteObject(brush);
 }
@@ -297,15 +298,17 @@ POINT FramePosition(ThumbPlace place, POINT pos, const RECT& area, SIZE size) {
         case kThumbLeft: pos.x -= size.cx; break;
         case kThumbRight: break;
     }
-    pos.x = std::clamp(pos.x, area.left, area.right - size.cx);
-    pos.y = std::clamp(pos.y, area.top, area.bottom - size.cy);
+    pos.x = std::clamp(pos.x, area.left, std::max(area.left, area.right - size.cx));
+    pos.y = std::clamp(pos.y, area.top, std::max(area.top, area.bottom - size.cy));
     return pos;
 }
 
 void ShowPeek() {
     HidePeek();
     const Gallery& gallery = s_gallery;
-    if (gallery.hot < 0 || gallery.hotClose || gallery.pressed >= 0 || !Thumb_IsShown(gallery.owner)) return;
+    if (gallery.hot < 0 || gallery.hot >= static_cast<int>(gallery.cards.size()) || gallery.hotClose ||
+        gallery.pressed >= 0 || !Thumb_IsShown(gallery.owner))
+        return;
     const Card& card = gallery.cards[gallery.hot];
     SIZE source{};
     if (!card.thumb || FAILED(DwmQueryThumbnailSourceSize(card.thumb, &source)) || source.cx <= 0 || source.cy <= 0) return;

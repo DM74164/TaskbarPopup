@@ -19,7 +19,7 @@ constexpr RECT kSecondRect{255, 380, 295, 420};
 std::map<HWND, RECT> iconRects;
 DWORD firstPid = 111;
 RECT menuFrame;
-int moves;
+int menuMoves;
 POINT trayCursor{};
 int cursorReturns = 0;
 bool moveDuringClick = false;
@@ -105,7 +105,7 @@ BOOL WINAPI MenuRect(HWND hwnd, LPRECT rect) {
 
 BOOL WINAPI MoveMenu(HWND hwnd, HWND, int x, int y, int, int, UINT) {
     if (!MenuVisible(hwnd)) return FALSE;
-    ++moves;
+    ++menuMoves;
     // 100% 屏幕上的菜单进入 150% 屏幕后重新测量大小。
     menuFrame = {x, y, x + 360, y + 270};
     return TRUE;
@@ -210,6 +210,15 @@ void CheckTrayCursor(Checks& checks) {
                       LOWORD(notifiedDetail) == WM_RBUTTONUP && inputBatches.size() == batches,
                   "TaskbarPopup's own menu is opened without any synthetic mouse input");
     g_mainWnd = nullptr;
+
+    s_iconCache[L"sample"] = CachedIcon{};
+    s_exeIconCache[L"sample"] = nullptr;
+    s_apps.emplace_back();
+    s_veiled.push_back({nullptr, false, 0, 255, 0});
+    Tray_Stop();
+    Tray_Refresh();
+    checks.Expect(!s_loading && !s_loadThread && s_apps.empty() && s_iconCache.empty() && s_exeIconCache.empty() && !AnyVeiled(),
+                  "shutdown releases veils and idle scan caches and blocks late refreshes");
 }
 
 void SetTrayFixture(std::vector<TrayApp> apps) {
@@ -370,10 +379,10 @@ void CheckTrayLegacySettings(Checks& checks) {
 
 void CheckTrayMenuDpi(Checks& checks) {
     menuFrame = {400, 650, 640, 830};
-    moves = 0;
+    menuMoves = 0;
     const TrayMenuAnchor anchor{{2, 1320}, kEdgeRight, kSecondary};
     checks.Expect(PlaceTrayMenu(kMenu, anchor), "menu relocation settles after a DPI-driven resize");
     const RECT expected{-360, 1080, 0, 1350};
-    checks.Expect(moves >= 2 && EqualRect(&menuFrame, &expected),
+    checks.Expect(menuMoves >= 2 && EqualRect(&menuFrame, &expected),
                   "menu stays in the triggering monitor's work area even if the anchor crosses its edge");
 }

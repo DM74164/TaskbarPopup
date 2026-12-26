@@ -420,6 +420,8 @@ void UpdateMouseHook() {
 }
 
 void TakeBindings() {
+    StopBindTimer();
+    s_press = {};
     {
         std::lock_guard<std::mutex> guard(s_bindLock);
         s_bindings = s_newBindings;

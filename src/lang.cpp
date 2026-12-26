@@ -54,6 +54,7 @@ const wchar_t* const kEnglish[][2] = {
     {L"音量", L"Volume"},
     {L"亮度", L"Brightness"},
     {L"开机自动启动", L"Start with Windows"},
+    {L"创建计划任务失败，已保留原来的自启设置。", L"Could not create the scheduled task. Your startup settings are unchanged."},
     {L"自动检查更新", L"Auto-check for updates"},
     {L"每天看一次 GitHub 上有没有新版本", L"Checks GitHub once a day"},
     {L"长按时长", L"Hold time"},
@@ -406,10 +407,10 @@ const wchar_t* Tr(const wchar_t* zh) {
 }
 
 std::wstring TrF(const wchar_t* zhFormat, ...) {
-    wchar_t text[1024];
+    wchar_t text[1024] = {};
     va_list args;
     va_start(args, zhFormat);
-    vswprintf(text, ARRAYSIZE(text), Tr(zhFormat), args);
+    if (vswprintf(text, ARRAYSIZE(text), Tr(zhFormat), args) < 0) text[0] = L'\0';
     va_end(args);
     text[ARRAYSIZE(text) - 1] = L'\0';
     return text;

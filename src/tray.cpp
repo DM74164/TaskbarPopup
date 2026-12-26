@@ -26,6 +26,7 @@
 #include <mutex>
 #include <set>
 #include <string_view>
+#include <utility>
 
 namespace app {
 
@@ -64,6 +65,8 @@ std::mutex s_lock;
 std::vector<TrayApp> s_apps;       // 最近一次读到的（s_lock 保护）
 bool s_loading = false;          // 由 s_lock 保护
 bool s_refreshQueued = false;
+HANDLE s_loadThread = nullptr;   // 由 s_lock 保护
+std::atomic<bool> s_stopping{false};
 // 解好的图标：快照没变就接着用，不用每次都解 PNG（只在读的线程里用，同一时间只有一个在读）
 struct CachedIcon {
     std::vector<BYTE> png;
@@ -124,8 +127,8 @@ std::map<std::wstring, std::vector<TrayOwner>> RunningTrayWindows(const std::set
         if (!exeNames.count(Lower(pe.szExeFile))) continue;
         HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
         if (!h) continue;
-        wchar_t path[MAX_PATH];
-        DWORD size = MAX_PATH;
+        wchar_t path[MAX_PATH * 2];
+        DWORD size = ARRAYSIZE(path);
         if (QueryFullProcessImageNameW(h, 0, path, &size)) {
             auto& owners = exes[Lower(path)];
             auto found = windows.find(pe.th32ProcessID);
@@ -161,7 +164,9 @@ std::shared_ptr<Gdiplus::Bitmap> BitmapFromPng(const std::vector<BYTE>& png) {
     {
         Gdiplus::Bitmap decoded(stream);
         int w = static_cast<int>(decoded.GetWidth()), h = static_cast<int>(decoded.GetHeight());
-        if (decoded.GetLastStatus() == Gdiplus::Ok && w > 0 && h > 0) {
+        // 压缩数据很小也可能解出超大的位图。托盘图标无需分配超过 4 MiB 的像素。
+        constexpr int kMaxIconSide = 1024;
+        if (decoded.GetLastStatus() == Gdiplus::Ok && w > 0 && h > 0 && w <= kMaxIconSide && h <= kMaxIconSide) {
             result = std::make_shared<Gdiplus::Bitmap>(w, h, PixelFormat32bppPARGB);
             Gdiplus::Graphics g(result.get());
             g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
@@ -239,7 +244,7 @@ bool LooksSame(Gdiplus::Bitmap* bmpSmall, Gdiplus::Bitmap* bmpLarge) {
     a.UnlockBits(&da);
     b.UnlockBits(&db);
     long long avg = covered ? diff / (covered * 4) : -1;
-    if (g_settings.debugLog) Log(L"托盘：%d×%d 的图标和程序本身同样大的图标平均差 %lld", w, h, avg);
+    if (g_debugLog) Log(L"托盘：%d×%d 的图标和程序本身同样大的图标平均差 %lld", w, h, avg);
     // 系统画快照时可能有一点点出入；换了颜色、换了图案的（状态图标）差得多
     return covered >= w * h / 8 && avg < 12;
 }
@@ -256,7 +261,7 @@ std::shared_ptr<Gdiplus::Bitmap> LargeFor(const std::wstring& exe, Gdiplus::Bitm
 }
 
 void LogIcon(const TrayApp& app) {
-    if (!g_settings.debugLog) return;
+    if (!g_debugLog) return;
     Log(L"托盘：%ls 的图标 %u×%u%ls", app.name.c_str(), app.icon ? app.icon->GetWidth() : 0,
         app.icon ? app.icon->GetHeight() : 0, app.iconLarge ? L"，放大时用程序本身的高清图标" : L"");
 }
@@ -314,9 +319,11 @@ bool SameIconId(const TrayApp& a, const TrayApp& b) {
 }
 
 void LoadIconSnapshot(HKEY key, const std::wstring& subkey, TrayApp& app) {
+    constexpr DWORD kMaxIconSnapshotBytes = 2 * 1024 * 1024;
     std::vector<BYTE> png;
     DWORD bytes = 0;
-    if (RegQueryValueExW(key, L"IconSnapshot", nullptr, nullptr, nullptr, &bytes) == ERROR_SUCCESS && bytes > 0) {
+    if (RegQueryValueExW(key, L"IconSnapshot", nullptr, nullptr, nullptr, &bytes) == ERROR_SUCCESS && bytes > 0 &&
+        bytes <= kMaxIconSnapshotBytes) {
         png.resize(bytes);
         if (RegQueryValueExW(key, L"IconSnapshot", nullptr, nullptr, png.data(), &bytes) == ERROR_SUCCESS) png.resize(bytes);
         else png.clear();
@@ -343,7 +350,7 @@ std::vector<TrayApp> LoadFromSettings() {
     std::vector<std::pair<std::wstring, std::wstring>> records;
     std::set<std::wstring> exeNames;
     wchar_t sub[256];
-    for (DWORD i = 0;; ++i) {
+    for (DWORD i = 0; !s_stopping; ++i) {
         DWORD len = ARRAYSIZE(sub);
         if (RegEnumKeyExW(root, i, sub, &len, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
         HKEY key;
@@ -361,6 +368,7 @@ std::vector<TrayApp> LoadFromSettings() {
     HWND taskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
     bool canQuery = taskbar && !IsHungAppWindow(taskbar);
     for (auto& [subkey, exe] : records) {
+        if (s_stopping) break;
         auto process = running.find(Lower(exe));
         if (process == running.end()) continue;
         HKEY key;
@@ -481,14 +489,14 @@ bool LoadFromToolbar(std::vector<TrayApp>& apps) {
     Ref<IAccessible> accessible;
     LONG accessibleCount = 0;
     const bool haveNames = accessibleFromWindow &&
-                           SUCCEEDED(accessibleFromWindow(toolbar, OBJID_CLIENT, IID_PPV_ARGS(&accessible.p))) &&
+                           SUCCEEDED(accessibleFromWindow(toolbar, static_cast<DWORD>(OBJID_CLIENT), IID_PPV_ARGS(&accessible.p))) &&
                            accessible.p && SUCCEEDED(accessible->get_accChildCount(&accessibleCount)) &&
                            accessibleCount == static_cast<LONG>(count);
 
     void* remote = VirtualAllocEx(explorer, nullptr, sizeof(TBBUTTON), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     bool ok = remote != nullptr;
     std::set<std::pair<UINT_PTR, UINT>> seen;
-    for (DWORD_PTR i = 0; ok && i < count; ++i) {
+    for (DWORD_PTR i = 0; ok && i < count && !s_stopping; ++i) {
         TBBUTTON button = {};
         TrayButtonData data = {};
         DWORD_PTR got = 0;
@@ -533,6 +541,7 @@ bool LoadFromToolbar(std::vector<TrayApp>& apps) {
 std::vector<TrayApp> Load() {
     std::vector<TrayApp> apps;
     if (!LegacyTray() || !LoadFromToolbar(apps)) {
+        if (s_stopping) return {};
         if (s_pendingToolbarRead) {
             std::lock_guard<std::mutex> guard(s_lock);
             return s_apps;
@@ -565,10 +574,11 @@ std::vector<TrayApp> Load() {
 DWORD WINAPI LoadThread(LPVOID) {
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // SHGetFileInfo 要
     for (;;) {
+        if (s_stopping) break;
         std::vector<TrayApp> apps = Load();
         std::lock_guard<std::mutex> guard(s_lock);
-        s_apps = std::move(apps);
-        if (!s_refreshQueued) {
+        if (!s_stopping) s_apps = std::move(apps);
+        if (s_stopping || !s_refreshQueued) {
             s_loading = false;
             break;
         }
@@ -668,7 +678,7 @@ std::vector<Button> TaskbarButtons(IUIAutomation* uia, HWND tray) {
             if (seen.insert(key + b.cls + L"|" + b.name).second) out.push_back(std::move(b));
         }
     }
-    if (g_settings.debugLog)
+    if (g_debugLog)
         Log(L"托盘：任务栏%ls，从它的 %d 个子窗口里找：%ls", IsWindowVisible(tray) ? L"显示着" : L"藏着",
             static_cast<int>(children.size()), found.c_str());
     return out;
@@ -898,6 +908,7 @@ std::wstring ClassOf(HWND h) {
 void Veil(HWND h) {
     if (!h || !IsWindow(h)) return;
     std::lock_guard<std::mutex> guard(s_veilLock);
+    if (s_stopping) return;
     for (const Veiled& v : s_veiled) {
         if (v.hwnd != h) continue;
         LONG_PTR style = GetWindowLongPtrW(h, GWL_EXSTYLE);
@@ -1056,6 +1067,7 @@ void WaitForTrayMenu(std::vector<HWND> seen, const Job& job, POINT trayPoint, Tr
 }
 
 bool ClickAt(const Button& button, const Job& job) {
+    if (s_stopping) return false;
     const bool placeMenu = job.right && job.anchor.edge >= 0 && !job.app.exe.empty();
     auto before = placeMenu ? TrayMenus() : std::vector<HWND>{};
     const POINT target = Center(button.rect);
@@ -1090,14 +1102,14 @@ bool ClickAt(const Button& button, const Job& job) {
 }
 
 void LaunchOnClickFailure(const Job& job) {
-    if (job.right || job.overflowOnly || job.app.exact) return;
+    if (s_stopping || job.right || job.overflowOnly || job.app.exact) return;
     Log(L"托盘：找不到 %ls 的托盘图标，改成再启动一次它", job.app.name.c_str());
     auto exe = std::make_unique<std::wstring>(job.app.exe);
     if (PostMessageW(g_mainWnd, WM_APP_TRAY_LAUNCH, 0, reinterpret_cast<LPARAM>(exe.get()))) exe.release();
 }
 
 void Names(const wchar_t* where, const std::vector<Button>& buttons) {
-    if (!g_settings.debugLog) return;
+    if (!g_debugLog) return;
     std::wstring list;
     for (const Button& b : buttons) {
         if (!list.empty()) list += L" | ";
@@ -1116,6 +1128,7 @@ void Collapse(IUIAutomation* uia, HWND tray) {
 
 // 返回是否在系统托盘里点到图标或展开了隐藏的图标。
 bool RunJob(const Job& job) {
+    if (s_stopping) return false;
     if (job.right && g_mainWnd && job.app.iconId.hWnd == g_mainWnd) {
         auto before = TrayMenus();
         if (!PostMessageW(g_mainWnd, WM_APP_TRAY, 0, MAKELPARAM(WM_RBUTTONUP, job.app.iconId.uID))) return false;
@@ -1142,7 +1155,7 @@ bool RunJob(const Job& job) {
             Names(L"隐藏的图标", inOverflow);
             const Button* b = BestMatch(inOverflow, job.app, false, false);
             if (!b) b = BestMatch(onTaskbar, job.app, false, false);
-            if (b && Press(*b)) {
+            if (b && !s_stopping && Press(*b)) {
                 Log(L"托盘：调用了 %ls 的托盘图标", b->name.c_str());
                 return true;
             }
@@ -1185,7 +1198,7 @@ bool RunJob(const Job& job) {
         if (chevron && veil && tray && !IsWindowVisible(tray) && IsVeiled(tray))
             SendMessageTimeoutW(g_mainWnd, WM_APP_TRAY_PEEK, 2, reinterpret_cast<LPARAM>(tray), SMTO_ABORTIFHUNG, 1000,
                                 &ours);
-        if (!chevron || !Press(*chevron)) {
+        if (s_stopping || !chevron || !Press(*chevron)) {
             Log(L"托盘：没能展开隐藏的图标（%ls）", chevron ? L"按钮按不动" : L"找不到按钮");
             LaunchOnClickFailure(job);
             return false;
@@ -1257,7 +1270,7 @@ DWORD WINAPI ClickThread(LPVOID param) {
         hideTaskbar = s_hideOwed;
         s_clicking = false;
     }
-    auto current = [&] { return s_clickSerial == job->serial; };
+    auto current = [&] { return !s_stopping && s_clickSerial == job->serial; };
     // 任务栏本来藏着：为了点隐藏的图标临时显示了，或者资源管理器展开隐藏的图标时自己把它显示了出来。
     // 点了的话等隐藏的图标和程序的菜单都关了，没点成就等这次展开的收起来，让主线程藏回去（不是本程序藏的、已经不用藏了的主线程不管）
     if (hideTaskbar) {
@@ -1294,8 +1307,11 @@ DWORD WINAPI ClickThread(LPVOID param) {
 }
 
 void StartJob(Job* job) {
+    // 菜单关闭前点击线程可能一直存活；它只用标识和路径，不让它持有 GDI+ 位图。
+    job->app.icon.reset();
+    job->app.iconLarge.reset();
     std::lock_guard<std::mutex> guard(s_veilLock);
-    if (s_clicking.exchange(true)) {  // 上一次还没点完
+    if (s_stopping || s_clicking.exchange(true)) {  // 上一次还没点完
         delete job;
         return;
     }
@@ -1318,14 +1334,42 @@ bool Tray_IsCurrentCleanup(WPARAM serial) { return serial > 2 && s_clickSerial =
 
 void Tray_Refresh() {
     std::lock_guard<std::mutex> guard(s_lock);
+    if (s_stopping) return;
     if (s_loading) {
         s_refreshQueued = true;
         return;
     }
+    if (s_loadThread) {
+        CloseHandle(s_loadThread);
+        s_loadThread = nullptr;
+    }
     if (HANDLE h = CreateThread(nullptr, 0, LoadThread, nullptr, 0, nullptr)) {
         s_loading = true;
-        CloseHandle(h);
+        s_loadThread = h;
     }
+}
+
+void Tray_Stop() {
+    HANDLE thread = nullptr;
+    {
+        std::lock_guard<std::mutex> guard(s_lock);
+        if (s_stopping.exchange(true)) return;
+        thread = std::exchange(s_loadThread, nullptr);
+        s_refreshQueued = false;
+    }
+    // 停止新的遮罩后，按原先的窗口样式恢复仍在等待菜单关闭的那一次。
+    UnveilAll(s_clickSerial.load());
+    if (thread) {
+        const bool done = WaitForGraphicsThread(thread, 2000);
+        CloseHandle(thread);
+        if (!done) return;
+    }
+    // 扫描线程可能在退出之前就已结束，缓存统一在确认它不再访问时释放。
+    std::lock_guard<std::mutex> guard(s_lock);
+    s_loading = false;
+    s_apps.clear();
+    s_iconCache.clear();
+    s_exeIconCache.clear();
 }
 
 namespace {
@@ -1436,7 +1480,7 @@ void Tray_ShowHidden() { StartJob(new Job{TrayApp{}, false, true}); }
 
 bool Tray_Busy() { return s_clicking; }
 
-void Tray_RepairVeil() {
+void Tray_RepairVeil(bool quiet) {
     for (const wchar_t* cls : {L"Shell_TrayWnd", L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow"}) {
         HWND h = FindWindowW(cls, nullptr);
         if (!h || !(GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_LAYERED)) continue;
@@ -1447,7 +1491,7 @@ void Tray_RepairVeil() {
         SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA);
         SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & ~WS_EX_LAYERED);
         RedrawWindow(h, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
-        Log(L"托盘：%ls 还是上次点托盘图标时调的透明，放回来", cls);
+        if (!quiet) Log(L"托盘：%ls 还是上次点托盘图标时调的透明，放回来", cls);
     }
 }
 

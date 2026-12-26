@@ -35,3 +35,6 @@ void CheckWinKey(Checks& checks);
 void CheckStartMonitor(Checks& checks);
 void CheckTrayMenuDpi(Checks& checks);
 void CheckThumbnailDpi(Checks& checks);
+void CheckElevation(Checks& checks);
+void CheckFloatWindows(Checks& checks);
+void CheckBrightness(Checks& checks);

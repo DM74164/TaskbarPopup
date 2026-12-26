@@ -402,7 +402,7 @@ float AddGroup(float x, float y, const wchar_t* title, const std::vector<RowFn>&
 }
 
 float ToggleRow(int which, float x, float y, float w) {
-    float h = Px(kToggleText[which].sub ? 54 : 42);
+    float h = Px(kToggleText[which].sub ? 54.0f : 42.0f);
     s_items.push_back({kToggleRow, which, RectF(x, y, w, h)});
     return h;
 }
@@ -607,8 +607,8 @@ float EditRow(float x, float y, float w) {
     s_items.push_back({kEditMini, 0, RectF(bx, y + Px(11), bw, bh)});
     std::wstring hint = Tr(L"F2 进入编辑，拖动调整布局。Enter 保存，Esc 取消，Ctrl+Z 撤销上一步");
     bool wrap = MeasureWidth(hint, Px(11.5f)) > w - 2 * pad;
-    s_texts.push_back({hint, RectF(x + pad, y + Px(44), w - 2 * pad, Px(wrap ? 34 : 18)), 1});
-    return Px(wrap ? 82 : 66);
+    s_texts.push_back({hint, RectF(x + pad, y + Px(44), w - 2 * pad, Px(wrap ? 34.0f : 18.0f)), 1});
+    return Px(wrap ? 82.0f : 66.0f);
 }
 
 // 每块屏幕分别设置时：说明现在改的是哪块屏幕
@@ -1780,8 +1780,12 @@ void TryHotkey(UINT hotkey) {
     bool hold = s_v.hold[which];
     const wchar_t* refusal = HotkeyRefusal(which, hotkey, hold);
     UINT vk = HotkeyVk(hotkey);
-    // 单按的键盘按键用 RegisterHotKey，先试试是不是被别的程序占了（鼠标键、长按这些试不出来）
-    bool viaRegister = !hold && !IsMouseVk(vk) && !IsModifierVk(vk) && vk != VK_CAPITAL && vk != VK_NUMLOCK && vk != VK_SCROLL;
+    // 单按的键盘按键用 RegisterHotKey，先试试是不是被别的程序占了（鼠标键、长按、同键另有长按的都走钩子）
+    bool sharedWithHold = false;
+    for (int other = 0; other < kHotkeyCount; ++other)
+        if (other != which && HotkeyEnabled(other) && s_v.hotkey[other] == hotkey && s_v.hold[other]) sharedWithHold = true;
+    bool viaRegister = !hold && !sharedWithHold && !IsMouseVk(vk) && !IsModifierVk(vk) && vk != VK_CAPITAL &&
+                       vk != VK_NUMLOCK && vk != VK_SCROLL;
     if (!refusal && viaRegister) {
         if (RegisterHotKey(s_hwnd, 0xBFFF, HotkeyMods(hotkey) | MOD_NOREPEAT, vk)) UnregisterHotKey(s_hwnd, 0xBFFF);
         else refusal = Tr(L"被别的程序占用了，换一个吧");
@@ -2153,6 +2157,7 @@ void SavePreset(int slot) {
 void ShowPresetMenu(const Item& it) {
     enum { kCmdUse = 1, kCmdOverwrite, kCmdDelete };
     HMENU menu = CreatePopupMenu();
+    if (!menu) return;
     AppendMenuW(menu, MF_STRING, kCmdUse, Tr(L"换上"));
     AppendMenuW(menu, MF_STRING, kCmdOverwrite, Tr(L"用现在的外观覆盖"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -2507,7 +2512,7 @@ void SetHover(const Item& it) {
 void ReleaseAll() {
     EndCapture();
     Popup_EndPreview();
-    KillTimer(s_hwnd, kTimerLive);
+    if (s_hwnd) KillTimer(s_hwnd, kTimerLive);
     s_framePosted = false;  // 排着的下一帧窗口关了就收不到了
     s_liveCapture = GlassCapture{};
     s_excluded = false;
@@ -2780,10 +2785,13 @@ LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_DESTROY:
             s_drag = -1;
+            EndCapture();
+            KillTimer(hwnd, kTimerSave);
+            KillTimer(hwnd, kTimerLive);
+            s_hwnd = nullptr;
             SaveNow();  // 还没到时候存的（比如拖着滑块关了窗口）
             SetUiEnglish(LanguageIsEnglish(g_settings.language));
             ReleaseAll();
-            s_hwnd = nullptr;
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -2882,7 +2890,8 @@ void SettingsDialog_Show() {
     ShowSide(ModuleSideOf(s_v.seg[kSegEdge]));  // 先显示现在弹的那条边的
     for (int i = 0; i < kToggleCount; ++i) s_knob[i] = s_v.on[i] ? 1.0f : 0.0f;
     const RECT work = LayoutFor(mon);
-    s_pos = {work.left + (work.right - work.left - s_width) / 2, work.top + (work.bottom - work.top - s_height) / 2};
+    s_pos = PositionInWorkArea(
+        {work.left + (work.right - work.left - s_width) / 2, work.top + (work.bottom - work.top - s_height) / 2}, work);
 
     s_hwnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, kClassName, Tr(L"TaskbarPopup 设置"),
                              WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, s_pos.x, s_pos.y, s_width, s_height, nullptr, nullptr,

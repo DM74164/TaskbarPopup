@@ -9,9 +9,9 @@
 // 工作区一变，桌面会重新排列图标，所以打开前记下图标的位置，关掉以后摆回去。
 #include "common.h"
 
-#include <sddl.h>
-
 #include <array>
+#include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -84,7 +84,38 @@ std::vector<Stretched> s_stretched;
 std::vector<Before> s_before;  // 不为空 = 打开过自动隐藏、跟着变大的窗口还没收拾完
 std::vector<Attempt> s_attempts;
 // 自动隐藏是本程序打开的（或者已经让动画线程去打开）。用户自己开着的不算，本程序也不会去关
-bool s_ownAutoHide = false;
+std::atomic<bool> s_ownAutoHide{false};
+
+// 只有主线程改这两份记录。崩溃可能发生在任意线程，取不到锁就跳过，不等待也不分配内存。
+SRWLOCK s_restoreLock = SRWLOCK_INIT;
+struct RestoreWrite {
+    RestoreWrite() { AcquireSRWLockExclusive(&s_restoreLock); }
+    ~RestoreWrite() { ReleaseSRWLockExclusive(&s_restoreLock); }
+    RestoreWrite(const RestoreWrite&) = delete;
+    RestoreWrite& operator=(const RestoreWrite&) = delete;
+};
+
+void RecordEverHidden(HWND taskbar) {
+    if (std::find(s_everHidden.begin(), s_everHidden.end(), taskbar) != s_everHidden.end()) return;
+    RestoreWrite guard;
+    s_everHidden.push_back(taskbar);
+}
+
+bool WasEverHidden(HWND taskbar) {
+    if (!TryAcquireSRWLockShared(&s_restoreLock)) return true;  // 无法核对时优先让任务栏恢复可见
+    const bool found = std::find(s_everHidden.begin(), s_everHidden.end(), taskbar) != s_everHidden.end();
+    ReleaseSRWLockShared(&s_restoreLock);
+    return found;
+}
+
+bool ReadStretched(size_t index, Stretched& item) {
+    if (!TryAcquireSRWLockShared(&s_restoreLock)) return false;
+    const bool found = index < s_stretched.size();
+    if (found) item = s_stretched[index];
+    ReleaseSRWLockShared(&s_restoreLock);
+    return found;
+}
+
 bool s_desktopMarked = false;  // 自动隐藏开着期间桌面到了前台，已经让图标线程读过一遍位置（DesktopIcons_Mark）
 DWORD s_autoHideOnAt = 0;      // 确认自动隐藏打开的时刻
 DWORD s_markedAt = 0;          // s_desktopMarked 是什么时候记的
@@ -154,15 +185,22 @@ bool NeedsTaskbar(HWND fg) {
     if (cls != L"Windows.UI.Core.CoreWindow") return true;
     std::wstring path = GetProcessPath(fg);
     if (path.empty()) return true;  // 查不到是哪个程序：照旧当开始菜单
-    return InList(ToLower(path.substr(path.find_last_of(L'\\') + 1)), kShellUiHosts);
+    size_t slash = path.find_last_of(L'\\');
+    std::wstring exe = slash == std::wstring::npos ? path : path.substr(slash + 1);
+    return InList(ToLower(exe), kShellUiHosts);
 }
 
 // 主屏任务栏是 Shell_TrayWnd，其他屏幕是 Shell_SecondaryTrayWnd
+template <class Fn>
+void ForEachTaskbar(Fn visit) {
+    if (HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr)) visit(primary);
+    HWND h = nullptr;
+    while ((h = FindWindowExW(nullptr, h, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) visit(h);
+}
+
 std::vector<HWND> FindTaskbars() {
     std::vector<HWND> list;
-    if (HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr)) list.push_back(primary);
-    HWND h = nullptr;
-    while ((h = FindWindowExW(nullptr, h, L"Shell_SecondaryTrayWnd", nullptr)) != nullptr) list.push_back(h);
+    ForEachTaskbar([&](HWND h) { list.push_back(h); });
     return list;
 }
 
@@ -198,19 +236,6 @@ bool ClearPersistedAutoHide(StuckRectsSettings& settings) {
         (flags & ~knownFlags) || !(flags & ABS_AUTOHIDE)) return false;
     settings[8] &= static_cast<BYTE>(~ABS_AUTOHIDE);
     return true;
-}
-
-std::wstring TokenUserSid(HANDLE token) {
-    DWORD size = 0;
-    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
-    if (!size) return {};
-    std::vector<BYTE> data(size);
-    if (!GetTokenInformation(token, TokenUser, data.data(), size, &size)) return {};
-    LPWSTR text = nullptr;
-    if (!ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(data.data())->User.Sid, &text)) return {};
-    std::wstring sid(text);
-    LocalFree(text);
-    return sid;
 }
 
 std::wstring TaskbarSettingsPath(const std::wstring& currentSid, const std::wstring& explorerSid) {
@@ -384,7 +409,10 @@ std::vector<std::wstring>& AutoHideExes() {
     if (!s_autoHideExesLoaded) {
         s_autoHideExesLoaded = true;
         wchar_t buf[4096] = {};
-        GetPrivateProfileStringW(L"State", L"AutoHideApps", L"", buf, ARRAYSIZE(buf), SettingsFile().c_str());
+        {
+            SettingsFileGuard guard;
+            GetPrivateProfileStringW(L"State", L"AutoHideApps", L"", buf, ARRAYSIZE(buf), SettingsFile().c_str());
+        }
         std::wstring list = buf;
         for (size_t start = 0; start < list.size();) {
             size_t end = list.find(L';', start);
@@ -419,6 +447,8 @@ void MarkNeedsAutoHide(Attempt& a) {
     s_autoHideExes.push_back(exe);
     std::wstring text;
     for (const std::wstring& name : s_autoHideExes) text += (text.empty() ? L"" : L";") + name;
+    SettingsFileGuard guard;
+    EnsureUnicodeIni();
     WritePrivateProfileStringW(L"State", L"AutoHideApps", text.c_str(), SettingsFile().c_str());
 }
 
@@ -531,7 +561,9 @@ DWORD TokenIntegrity(HANDLE token) {
     if (!size || !GetTokenInformation(token, TokenIntegrityLevel, buf.data(), size, &size))
         return SECURITY_MANDATORY_SYSTEM_RID;
     PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf.data())->Label.Sid;
-    return *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1);
+    UCHAR count = *GetSidSubAuthorityCount(sid);
+    if (count == 0) return SECURITY_MANDATORY_SYSTEM_RID;
+    return *GetSidSubAuthority(sid, count - 1);
 }
 
 // 窗口属于权限比本程序高的进程（以管理员身份运行的程序）：系统不让本程序挪它的窗口，
@@ -596,6 +628,7 @@ bool PlanStretch(HWND hwnd, HMONITOR monitor, RECT& want, bool direct = false) {
     if (s && s->monitor == monitor && Near(cur, s->rect, tol)) {
         // 拉伸生效了（有的程序会按字符格之类把尺寸微调几个像素，也算）
         if (a.last) Log(L"拉伸生效 %ls %ls", Describe(hwnd).c_str(), RectText(cur).c_str());
+        RestoreWrite guard;
         s->rect = cur;
         a.last = 0;
         return false;
@@ -613,13 +646,16 @@ bool PlanStretch(HWND hwnd, HMONITOR monitor, RECT& want, bool direct = false) {
         // 已经铺满了：打开自动隐藏以后，程序自己就照着新的工作区摆好了
         if (a.last) Log(L"已铺满 %ls %ls", Describe(hwnd).c_str(), RectText(cur).c_str());
         if (s) {
+            RestoreWrite guard;
             s->rect = cur;
         } else if (const Before* b = FindBefore(monitor)) {
             // 自动隐藏打开期间才最大化的窗口也记下来，关掉以后照样缩回去
             // （有的程序照工作区自己定最大化大小、不带边框，不记的话会被当成铺满整块屏的游戏而不缩）
             RECT unused;
-            if (!BorderAround(b->work, cur, BorderLimit(monitor), unused))
+            if (!BorderAround(b->work, cur, BorderLimit(monitor), unused)) {
+                RestoreWrite guard;
                 s_stretched.push_back({hwnd, monitor, border, cur});
+            }
         }
         a.last = 0;
         return false;
@@ -666,8 +702,11 @@ bool PlanStretch(HWND hwnd, HMONITOR monitor, RECT& want, bool direct = false) {
     a.probing = false;
     a.pumped = false;
 
-    if (s) *s = {hwnd, monitor, border, want};
-    else s_stretched.push_back({hwnd, monitor, border, want});
+    {
+        RestoreWrite guard;
+        if (s) *s = {hwnd, monitor, border, want};
+        else s_stretched.push_back({hwnd, monitor, border, want});
+    }
     Log(L"拉伸 %ls %ls -> %ls", Describe(hwnd).c_str(), RectText(cur).c_str(), RectText(want).c_str());
     return true;
 }
@@ -730,7 +769,7 @@ void ShrinkMaximized(HMONITOR monitor, const RECT& screen, const RECT& from, con
 }
 
 // 本程序拉伸过的窗口，还停在拉伸后的大小的话缩回现在的工作区
-void ShrinkBack(const Stretched& s) {
+void ShrinkBack(const Stretched& s, bool quiet = false) {
     MONITORINFO mi = {sizeof(mi)};
     RECT cur;
     // 已经还原、最小化，或者挪到别的屏幕（系统会按那块屏重新最大化）的就不管了
@@ -741,28 +780,44 @@ void ShrinkBack(const Stretched& s) {
         RECT r = Inflate(mi.rcWork, s.border);
         if (!EqualRect(&r, &cur)) {
             SetWindowRectAsync(s.hwnd, r);
-            Log(L"缩回 %ls -> %ls", Describe(s.hwnd).c_str(), RectText(r).c_str());
+            if (!quiet) Log(L"缩回 %ls -> %ls", Describe(s.hwnd).c_str(), RectText(r).c_str());
         }
     }
-    ForgetRequests(s.hwnd);
+    if (!quiet) ForgetRequests(s.hwnd);
 }
 
 void RestoreStretched() {
-    for (const Stretched& s : s_stretched) ShrinkBack(s);
-    s_stretched.clear();
+    std::vector<Stretched> items;
+    {
+        RestoreWrite guard;
+        items.swap(s_stretched);
+    }
+    for (const Stretched& s : items) ShrinkBack(s);
 }
 
 // 第三版自己扩大过工作区（SPI_SETWORKAREA），被强行结束时记在设置文件里。
 // 资源管理器一般很快就会改回去，这里只是再确认一次，并清掉这条记录
 void UndoLegacyWorkAreas() {
     wchar_t buf[2048] = {};
-    GetPrivateProfileStringW(L"State", L"WorkAreas", L"", buf, ARRAYSIZE(buf), SettingsFile().c_str());
+    {
+        SettingsFileGuard guard;
+        GetPrivateProfileStringW(L"State", L"WorkAreas", L"", buf, ARRAYSIZE(buf), SettingsFile().c_str());
+    }
     if (!*buf) return;
     for (const wchar_t* p = buf; *p;) {
         RECT s, o, x;
-        int n = swscanf(p, L"%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld", &s.left, &s.top, &s.right, &s.bottom,
-                        &o.left, &o.top, &o.right, &o.bottom, &x.left, &x.top, &x.right, &x.bottom);
-        if (n != 12) break;
+        auto readRect = [&](RECT& rect) {
+            for (LONG* field : {&rect.left, &rect.top, &rect.right, &rect.bottom}) {
+                wchar_t* end = nullptr;
+                errno = 0;
+                *field = std::wcstol(p, &end, 10);
+                if (p == end || errno == ERANGE) return false;
+                p = end;
+                if (field != &rect.bottom && *p++ != L',') return false;
+            }
+            return true;
+        };
+        if (!readRect(s) || *p++ != L',' || !readRect(o) || *p++ != L',' || !readRect(x) || (*p && *p != L';')) break;
         HMONITOR m = MonitorFromRect(&s, MONITOR_DEFAULTTONULL);
         MONITORINFO mi = {sizeof(mi)};
         if (m && GetMonitorInfoW(m, &mi) && EqualRect(&mi.rcMonitor, &s)) {
@@ -773,10 +828,9 @@ void UndoLegacyWorkAreas() {
             }
             if (!EqualRect(&mi.rcWork, &x)) ShrinkMaximized(m, s, x, mi.rcWork);
         }
-        const wchar_t* next = wcschr(p, L';');
-        if (!next) break;
-        p = next + 1;
+        if (*p) ++p;
     }
+    SettingsFileGuard guard;
     WritePrivateProfileStringW(L"State", L"WorkAreas", nullptr, SettingsFile().c_str());
 }
 
@@ -922,13 +976,22 @@ void CALLBACK OnAfterShow(HWND hwnd, UINT, UINT_PTR id, DWORD) {
 }
 
 void ShrinkShown() {
-    s_stretched.erase(std::remove_if(s_stretched.begin(), s_stretched.end(),
-                                     [](const Stretched& s) {
-                                         if (HiddenOn(s.monitor)) return false;
-                                         ShrinkBack(s);
-                                         return true;
-                                     }),
-                      s_stretched.end());
+    // 确定任务栏所在屏幕可能会调用 Explorer，不能在持有恢复锁时做。
+    std::vector<HMONITOR> hidden;
+    for (const Hidden& h : s_hidden)
+        if (IsWindow(h.taskbar)) hidden.push_back(TaskbarMonitor(h.taskbar));
+    std::vector<Stretched> toShrink;
+    {
+        RestoreWrite guard;
+        s_stretched.erase(std::remove_if(s_stretched.begin(), s_stretched.end(),
+                                         [&](const Stretched& s) {
+                                             if (std::find(hidden.begin(), hidden.end(), s.monitor) != hidden.end()) return false;
+                                             toShrink.push_back(s);
+                                             return true;
+                                         }),
+                          s_stretched.end());
+    }
+    for (const Stretched& s : toShrink) ShrinkBack(s);
 }
 
 void ShrinkAfterShow() {
@@ -1149,7 +1212,7 @@ bool EnterHiddenMode(HMONITOR monitor, HWND window) {
                     if (o.monitor == tbMonitor && nativeFullscreenOn(o.window, o.monitor)) animate = false;
             }
         }
-        if (std::find(s_everHidden.begin(), s_everHidden.end(), tb) == s_everHidden.end()) s_everHidden.push_back(tb);
+        RecordEverHidden(tb);
         if (autoHide) s_autoHideAskedAt = now;
         // 截图盖住任务栏以后再开自动隐藏、拉伸窗口
         TaskbarAnim_Hide(tb, own ? stretch : nullptr, want, animate, seq);
@@ -1394,9 +1457,9 @@ void EvaluateNow(bool enforce) {
     bool changed = target != s_targetMonitor || window != s_targetWindow;
     if (!enforce && !changed) return;
     if (changed) {
-        if (g_settings.debugLog) Log(L"目标 %ls（前台 %ls）", Describe(window).c_str(), Describe(fg).c_str());
+        if (g_debugLog) Log(L"目标 %ls（前台 %ls）", Describe(window).c_str(), Describe(fg).c_str());
         // 原来的目标还在前台却不算了：记下它现在的样子，好查是程序自己还原了还是最大化成了别的大小
-        if (g_settings.debugLog && !window && fg && fg == s_targetWindow) {
+        if (g_debugLog && !window && fg && fg == s_targetWindow) {
             RECT r = {};
             GetWindowRect(fg, &r);
             MONITORINFO mi = {sizeof(mi)};
@@ -1627,7 +1690,10 @@ void Taskbar_RestoreAll() {
     s_onFailures = 0;
     s_hidden.clear();
     SyncHiddenFlag();
-    s_everHidden.clear();
+    {
+        RestoreWrite guard;
+        s_everHidden.clear();
+    }
     UndoLegacyWorkAreas();
     if (wasOn) {
         PumpSentMessages(400);  // 等资源管理器广播完、各程序把窗口缩回去、桌面排好图标
@@ -1646,24 +1712,38 @@ void Taskbar_RestoreAll() {
 void Taskbar_EmergencyRestore(bool crash) {
     TaskbarAnim_Abort();  // 动画线程上排着的“藏起来、打开自动隐藏”不要再做了
     // 先关自动隐藏，任务栏回来以后最大化的窗口才不会钻到它下面。
-    // 崩溃可能发生在别的线程上，再看一眼设置文件里的记号
-    bool autoHide = s_ownAutoHide || GetRestoreAutoHideFlag();
-    if (autoHide) Taskbar_SetAutoHide(false);
-    // 本程序藏过的不管现在看上去是否可见都发一次：藏的请求可能还排在资源管理器的队列里
-    for (HWND h : FindTaskbars())
-        if (!IsWindowVisible(h) || std::find(s_everHidden.begin(), s_everHidden.end(), h) != s_everHidden.end())
-            ShowWindowAsync(h, SW_SHOWNA);
-    // 直接拉伸过的窗口：工作区没变过，不会有程序自己缩回去。
-    // 开着自动隐藏时拉伸的，正常退出由 Taskbar_RestoreAll 等工作区变回来再缩；崩溃时不等别的，最多等半秒工作区变回来就缩
-    if (!autoHide) {
-        for (const Stretched& st : s_stretched) ShrinkBack(st);
-    } else if (crash) {
-        for (const Stretched& st : s_stretched) {
-            MONITORINFO mi = {sizeof(mi)};
-            for (int i = 0; i < 10 && GetMonitorInfoW(st.monitor, &mi) && EqualRect(&mi.rcWork, &mi.rcMonitor); ++i)
-                Sleep(50);
-            ShrinkBack(st);
+    // 崩溃时避免锁设置文件或写日志；非崩溃退出时再核对一次设置文件里的记号
+    bool autoHide = s_ownAutoHide.load(std::memory_order_acquire) || (!crash && GetRestoreAutoHideFlag());
+    if (autoHide) {
+        if (crash) {
+            APPBARDATA abd = {sizeof(abd)};
+            abd.hWnd = FindWindowW(L"Shell_TrayWnd", nullptr);
+            if (abd.hWnd && !IsHungAppWindow(abd.hWnd)) {
+                UINT state = static_cast<UINT>(SHAppBarMessage(ABM_GETSTATE, &abd));
+                if (state & ABS_AUTOHIDE) {
+                    abd.lParam = state & ~static_cast<UINT>(ABS_AUTOHIDE);
+                    SHAppBarMessage(ABM_SETSTATE, &abd);
+                }
+            }
+        } else {
+            Taskbar_SetAutoHide(false);
         }
+    }
+    // 本程序藏过的不管现在看上去是否可见都发一次：藏的请求可能还排在资源管理器的队列里
+    ForEachTaskbar([](HWND h) {
+        if (!IsWindowVisible(h) || WasEverHidden(h)) ShowWindowAsync(h, SW_SHOWNA);
+    });
+    // 正常退出时 Taskbar_RestoreAll 会等工作区恢复。崩溃时所有窗口共用半秒等待时间。
+    if (autoHide && !crash) return;
+    const DWORD start = GetTickCount();
+    Stretched st{};
+    for (size_t i = 0; ReadStretched(i, st); ++i) {
+        if (autoHide) {
+            MONITORINFO mi = {sizeof(mi)};
+            while (GetTickCount() - start < 500 && GetMonitorInfoW(st.monitor, &mi) && EqualRect(&mi.rcWork, &mi.rcMonitor))
+                Sleep(50);
+        }
+        ShrinkBack(st, crash);
     }
 }
 
@@ -1677,7 +1757,7 @@ void Fullscreen_DisplayChanged() {
     s_homes.clear();
     s_screenKeys.clear();
     s_explorerStartedAt = GetTickCount();
-    if (g_settings.debugLog) {
+    if (g_debugLog) {
         Log(L"屏幕变了");
         Fullscreen_LogState();
     }

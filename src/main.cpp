@@ -14,6 +14,7 @@ namespace app {
 HINSTANCE g_instance = nullptr;
 HWND g_mainWnd = nullptr;
 Settings g_settings;
+std::atomic<bool> g_debugLog{false};
 
 namespace {
 
@@ -21,12 +22,15 @@ constexpr wchar_t kMainClass[] = L"TaskbarPopupMain";
 constexpr wchar_t kRunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kRunValue[] = L"TaskbarPopup";
 constexpr DWORD kExitDeadlineMs = 15000;  // 退出最多花这么久，超过就直接结束进程（正常收尾各步都有自己的超时，加起来也到不了）
+bool s_keepGdiplus = false;
 
 enum MenuId {
     ID_SHOW = 100, ID_SETTINGS, ID_CHECKUPDATE, ID_AUTOHIDE, ID_ALWAYSHIDE, ID_LONGPRESS, ID_AUTOSTART, ID_DEBUGLOG, ID_OPENLOG,
     ID_RUNASADMIN, ID_COPYDIAGNOSTICS, ID_EXIT
 };
 
+std::mutex s_trayLock;      // 保护 s_nid 与 s_balloonUrl（后台线程失败时可能调用 ShowTrayBalloon）
+bool s_balloonBusy = false;  // 并发通知走调用者的备用提示，避免两个气泡和点击网址错配
 NOTIFYICONDATAW s_nid = {};
 HICON s_trayIcon = nullptr;
 UINT s_msgTaskbarCreated = 0;
@@ -57,15 +61,19 @@ HICON CreateAppIcon() {
 }
 
 void AddTrayIcon() {
-    s_nid = {};
-    s_nid.cbSize = sizeof(s_nid);
-    s_nid.hWnd = g_mainWnd;
-    s_nid.uID = 1;
-    s_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    s_nid.uCallbackMessage = WM_APP_TRAY;
-    s_nid.hIcon = s_trayIcon;
-    lstrcpynW(s_nid.szTip, Tr(L"TaskbarPopup：全屏隐藏任务栏 / 长按 Win 弹出"), ARRAYSIZE(s_nid.szTip));
-    Shell_NotifyIconW(NIM_ADD, &s_nid);
+    NOTIFYICONDATAW nid = {};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_mainWnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_APP_TRAY;
+    nid.hIcon = s_trayIcon;
+    lstrcpynW(nid.szTip, Tr(L"TaskbarPopup：全屏隐藏任务栏 / 长按 Win 弹出"), ARRAYSIZE(nid.szTip));
+    {
+        std::lock_guard<std::mutex> guard(s_trayLock);
+        s_nid = nid;
+    }
+    Shell_NotifyIconW(NIM_ADD, &nid);
 }
 
 void ShowPopupDeferred() {
@@ -131,9 +139,9 @@ void HandleCommand(UINT id) {
             ToggleRunAsAdmin();
             break;
         case ID_DEBUGLOG:
-            g_settings.debugLog = !g_settings.debugLog;
+            g_debugLog = !g_debugLog;
             SaveSettings();
-            if (g_settings.debugLog) {
+            if (g_debugLog) {
                 Log(L"---- 打开诊断日志 ----");
                 Fullscreen_LogState();
             }
@@ -158,6 +166,7 @@ void HandleCommand(UINT id) {
 
 void ShowTrayMenu() {
     HMENU menu = CreatePopupMenu();
+    if (!menu) return;
     auto check = [](bool on) { return on ? MF_CHECKED : MF_UNCHECKED; };
     std::wstring longPressText = TrF(L"长按 Win 键弹出迷你任务栏（%d 毫秒）", g_settings.longPressMs);
 
@@ -172,8 +181,8 @@ void ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING | check(g_settings.runAsAdmin), ID_RUNASADMIN, Tr(L"以管理员身份运行（游戏里也能长按 Win）"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_COPYDIAGNOSTICS, Tr(L"复制诊断摘要"));
-    AppendMenuW(menu, MF_STRING | check(g_settings.debugLog), ID_DEBUGLOG, Tr(L"记录诊断日志"));
-    if (g_settings.debugLog || GetFileAttributesW(LogFile().c_str()) != INVALID_FILE_ATTRIBUTES)
+    AppendMenuW(menu, MF_STRING | check(g_debugLog), ID_DEBUGLOG, Tr(L"记录诊断日志"));
+    if (g_debugLog || GetFileAttributesW(LogFile().c_str()) != INVALID_FILE_ATTRIBUTES)
         AppendMenuW(menu, MF_STRING, ID_OPENLOG, Tr(L"打开诊断日志所在文件夹"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_EXIT, Tr(L"退出"));
@@ -200,7 +209,14 @@ void Shutdown() {
     Fullscreen_SetEnabled(false);
     Log(L"退出：还原任务栏");
     Taskbar_RestoreAll();
-    Shell_NotifyIconW(NIM_DELETE, &s_nid);
+    NOTIFYICONDATAW nid = {};
+    {
+        std::lock_guard<std::mutex> guard(s_trayLock);
+        nid = s_nid;
+        s_nid = {};
+        s_balloonUrl.clear();
+    }
+    if (nid.cbSize) Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
 LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -253,6 +269,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DISPLAYCHANGE:
             DesktopIcons_DisplayChanged();
             Fullscreen_DisplayChanged();
+            Brightness_DisplayChanged();
             Popup_DisplayChanged();
             Attention_DisplayChanged();
             SettingsDialog_DisplayChanged();
@@ -273,13 +290,15 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             switch (LOWORD(lParam)) {
                 case WM_LBUTTONUP: ShowPopupDeferred(); break;
                 case WM_RBUTTONUP: ShowTrayMenu(); break;
-                case NIN_BALLOONUSERCLICK:
-                    if (!s_balloonUrl.empty()) {
-                        std::wstring url;
+                case NIN_BALLOONUSERCLICK: {
+                    std::wstring url;
+                    {
+                        std::lock_guard<std::mutex> guard(s_trayLock);
                         url.swap(s_balloonUrl);
-                        LaunchAsUser(url);  // 本程序是管理员时浏览器也以普通权限打开
                     }
+                    if (!url.empty()) LaunchAsUser(url);  // 本程序是管理员时浏览器也以普通权限打开
                     break;
+                }
             }
             return 0;
 
@@ -298,14 +317,15 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_DESTROY:
             // 收尾时某一步卡住（资源管理器或别的程序没响应、后台线程卡在系统调用里）也要保证进程结束，
             // 不然托盘图标没了、任务管理器里还留着
-            CreateThread(
-                nullptr, 0,
-                [](void*) -> DWORD {
-                    Sleep(kExitDeadlineMs);
-                    TerminateProcess(GetCurrentProcess(), 0);
-                    return 0;
-                },
-                nullptr, 0, nullptr);
+            if (HANDLE watchdog = CreateThread(
+                    nullptr, 0,
+                    [](void*) -> DWORD {
+                        Sleep(kExitDeadlineMs);
+                        TerminateProcess(GetCurrentProcess(), 0);
+                        return 0;
+                    },
+                    nullptr, 0, nullptr))
+                CloseHandle(watchdog);
             Shutdown();
             PostQuitMessage(0);
             return 0;
@@ -321,7 +341,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 }
 
 LONG WINAPI OnCrash(EXCEPTION_POINTERS*) {
-    Tray_RepairVeil();           // 点托盘图标时调透明的任务栏放回来
+    Tray_RepairVeil(true);       // 点托盘图标时调透明的任务栏放回来
     Taskbar_EmergencyRestore();  // 崩溃也别把任务栏留在隐藏状态
     DesktopIcons_EmergencyShow();
     return EXCEPTION_CONTINUE_SEARCH;
@@ -329,29 +349,52 @@ LONG WINAPI OnCrash(EXCEPTION_POINTERS*) {
 
 }  // namespace
 
+bool WaitForGraphicsThread(HANDLE thread, DWORD ms) {
+    if (WaitForSingleObject(thread, ms) == WAIT_OBJECT_0) return true;
+    // 有线程可能仍在绘制或释放位图，退出时由系统统一回收。
+    s_keepGdiplus = true;
+    return false;
+}
+
 bool ShowTrayBalloon(const wchar_t* title, const wchar_t* text, const wchar_t* clickUrl) {
-    NOTIFYICONDATAW nid = s_nid;
+    NOTIFYICONDATAW nid = {};
+    {
+        std::lock_guard<std::mutex> guard(s_trayLock);
+        if (!s_nid.cbSize || s_balloonBusy) return false;
+        s_balloonBusy = true;
+        nid = s_nid;
+    }
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = NIIF_INFO;
     lstrcpynW(nid.szInfoTitle, title, ARRAYSIZE(nid.szInfoTitle));
     lstrcpynW(nid.szInfo, text, ARRAYSIZE(nid.szInfo));
-    if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) return false;
+    const BOOL shown = Shell_NotifyIconW(NIM_MODIFY, &nid);
     // 新气泡顶替旧的：点击只对应最近弹出的那个（别的提示被点时不打开网页）
+    std::lock_guard<std::mutex> guard(s_trayLock);
+    s_balloonBusy = false;
+    if (!shown || !s_nid.cbSize) return false;
     s_balloonUrl = clickUrl ? clickUrl : L"";
     return true;
 }
 
 std::wstring SettingsDir() {
     wchar_t buf[MAX_PATH] = {};
-    GetEnvironmentVariableW(L"APPDATA", buf, MAX_PATH);
-    return std::wstring(buf) + L"\\TaskbarPopup";
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", buf, ARRAYSIZE(buf));
+    if (n > 0 && n < ARRAYSIZE(buf)) return std::wstring(buf, n) + L"\\TaskbarPopup";
+    PWSTR known = nullptr;
+    std::wstring base;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &known)) && known) {
+        base = known;
+        CoTaskMemFree(known);
+    }
+    return base + L"\\TaskbarPopup";
 }
 
 std::wstring SettingsFile() { return SettingsDir() + L"\\settings.ini"; }
 
 namespace {
 
-std::mutex s_settingsFileLock;  // 导入替换整个文件时，保留桌面图标线程写入的恢复状态。
+std::recursive_mutex s_settingsFileLock;  // 串行化跨线程对 settings.ini 的读写、转码与导入替换
 
 // WritePrivateProfileString 新建的文件是 ANSI 编码，系统代码页以外的字符（比如英文版 Windows 上中文名字的程序）
 // 会存成“?”。先建好一个带 UTF-16 BOM 的文件，之后的读写就都按 Unicode；旧版本留下的 ANSI 文件转换一次
@@ -404,7 +447,11 @@ bool EnsureUnicodeIni(const std::wstring& file) {
 
 }  // namespace
 
+SettingsFileGuard::SettingsFileGuard() { s_settingsFileLock.lock(); }
+SettingsFileGuard::~SettingsFileGuard() { s_settingsFileLock.unlock(); }
+
 void EnsureUnicodeIni() {
+    SettingsFileGuard guard;
     CreateDirectoryW(SettingsDir().c_str(), nullptr);
     EnsureUnicodeIni(SettingsFile());
 }
@@ -578,9 +625,21 @@ void ParseFreeLayout(const std::wstring& text, ModuleSet& mods) {
         parts.push_back(ToLower(text.substr(start, end - start)));
         start = end + 1;
     }
+    auto readValues = [](const wchar_t* p, std::initializer_list<float*> values) {
+        int count = 0;
+        for (float* value : values) {
+            wchar_t* end = nullptr;
+            const float parsed = std::wcstof(p, &end);
+            if (end == p || !std::isfinite(parsed)) break;
+            *value = parsed;
+            ++count;
+            if (*end != L',') break;
+            p = end + 1;
+        }
+        return count;
+    };
     float scale = 0;
-    if (parts.empty() || swscanf(parts[0].c_str(), L"%f,%f,%f", &mods.freeW, &mods.freeH, &scale) < 2 ||
-        !std::isfinite(mods.freeW) || !std::isfinite(mods.freeH) ||
+    if (parts.empty() || readValues(parts[0].c_str(), {&mods.freeW, &mods.freeH, &scale}) < 2 ||
         mods.freeW < 8 || mods.freeH < 8 || mods.freeW > 20000 || mods.freeH > 20000)
         return;
     mods.freeScale = scale >= kMinIconSize && scale <= kMaxIconSize
@@ -594,9 +653,8 @@ void ParseFreeLayout(const std::wstring& text, ModuleSet& mods) {
         for (int k = 0; k < kFreeItems; ++k)
             if (key == FreeItemKey(k)) item = k;
         FreeBox b;
-        if (item < 0 || swscanf(parts[i].c_str() + colon + 1, L"%f,%f,%f,%f", &b.x, &b.y, &b.w, &b.h) != 4) continue;
-        if (std::isfinite(b.x) && std::isfinite(b.y) && std::isfinite(b.w) && std::isfinite(b.h) &&
-            b.w > 0 && b.h > 0)
+        if (item < 0 || readValues(parts[i].c_str() + colon + 1, {&b.x, &b.y, &b.w, &b.h}) != 4) continue;
+        if (std::abs(b.x) <= 20000 && std::abs(b.y) <= 20000 && b.w > 0 && b.w <= 20000 && b.h > 0 && b.h <= 20000)
             mods.box[item] = b;
     }
     mods.free = true;
@@ -785,6 +843,7 @@ bool WriteHiddenTrayIcons(const std::vector<std::wstring>& icons, const std::wst
 }  // namespace
 
 bool SaveHiddenTrayIcons(std::vector<std::wstring> icons) {
+    SettingsFileGuard guard;
     EnsureUnicodeIni();
     if (!WriteHiddenTrayIcons(icons, SettingsFile())) {
         Log(L"托盘：无法保存拖出隐藏的图标");
@@ -795,6 +854,7 @@ bool SaveHiddenTrayIcons(std::vector<std::wstring> icons) {
 }
 
 void LoadSettings() {
+    SettingsFileGuard guard;
     EnsureUnicodeIni();
     std::wstring f = SettingsFile();
     g_settings.autoHideOnFullscreen = GetPrivateProfileIntW(L"General", L"AutoHideOnFullscreen", 1, f.c_str()) != 0;
@@ -855,7 +915,7 @@ void LoadSettings() {
     g_settings.language = language;
     SetUiEnglish(LanguageIsEnglish(g_settings.language));
     g_settings.popupScale = std::max(kMinPopupScale, std::min(scale, kMaxPopupScale));
-    g_settings.debugLog = GetPrivateProfileIntW(L"General", L"DebugLog", 0, f.c_str()) != 0;
+    g_debugLog = GetPrivateProfileIntW(L"General", L"DebugLog", 0, f.c_str()) != 0;
     g_settings.runAsAdmin = GetPrivateProfileIntW(L"General", L"RunAsAdmin", 0, f.c_str()) != 0;
     g_settings.checkUpdates = GetPrivateProfileIntW(L"General", L"CheckUpdates", 0, f.c_str()) != 0;
     g_settings.keepFloatsOnTop = GetPrivateProfileIntW(L"General", L"KeepFloatsOnTop", 1, f.c_str()) != 0;
@@ -962,9 +1022,10 @@ void LoadSettings() {
             ScreenPlace p;
             p.key = ToLower(item.substr(0, a));
             size_t c = item.find(L'|', b + 1);
-            int edge = _wtoi(item.substr(a + 1, b - a - 1).c_str()), align = _wtoi(item.substr(b + 1, c - b - 1).c_str());
-            p.edge = edge >= kEdgeBottom && edge <= kEdgeAll ? edge : kEdgeBottom;
-            p.align = align >= kAlignSystem && align <= kAlignCustom ? align : kAlignSystem;
+            const int screenEdge = _wtoi(item.substr(a + 1, b - a - 1).c_str());
+            const int screenAlign = _wtoi(item.substr(b + 1, c - b - 1).c_str());
+            p.edge = screenEdge >= kEdgeBottom && screenEdge <= kEdgeAll ? screenEdge : kEdgeBottom;
+            p.align = screenAlign >= kAlignSystem && screenAlign <= kAlignCustom ? screenAlign : kAlignSystem;
             if (c != std::wstring::npos) p.offset = ClampOffset(_wtoi(item.substr(c + 1).c_str()));
             if (!FindScreenPlace(g_settings.screens, p.key)) g_settings.screens.push_back(p);
         }
@@ -979,6 +1040,7 @@ void LoadSettings() {
 }
 
 void SaveSettings() {
+    SettingsFileGuard guard;
     EnsureUnicodeIni();
     std::wstring f = SettingsFile();
     WritePrivateProfileStringW(L"General", L"AutoHideOnFullscreen", g_settings.autoHideOnFullscreen ? L"1" : L"0", f.c_str());
@@ -1022,7 +1084,7 @@ void SaveSettings() {
     WritePrivateProfileStringW(L"General", L"MarkScreens", g_settings.markScreens ? L"1" : L"0", f.c_str());
     WritePrivateProfileStringW(L"General", L"BrightnessAllScreens", g_settings.brightnessAllScreens ? L"1" : L"0", f.c_str());
     WritePrivateProfileStringW(L"General", L"Language", std::to_wstring(g_settings.language).c_str(), f.c_str());
-    WritePrivateProfileStringW(L"General", L"DebugLog", g_settings.debugLog ? L"1" : L"0", f.c_str());
+    WritePrivateProfileStringW(L"General", L"DebugLog", g_debugLog ? L"1" : L"0", f.c_str());
     WritePrivateProfileStringW(L"General", L"RunAsAdmin", g_settings.runAsAdmin ? L"1" : L"0", f.c_str());
     WritePrivateProfileStringW(L"General", L"CheckUpdates", g_settings.checkUpdates ? L"1" : L"0", f.c_str());
     WritePrivateProfileStringW(L"General", L"KeepFloatsOnTop", g_settings.keepFloatsOnTop ? L"1" : L"0", f.c_str());
@@ -1142,6 +1204,7 @@ bool IsSameIni(const std::wstring& a, const std::wstring& b) {
 }  // namespace
 
 std::vector<int> LookPresets() {
+    SettingsFileGuard guard;
     std::vector<int> slots;
     std::wstring f = SettingsFile();
     for (int slot = 1; slot <= kMaxLookPresets; ++slot)
@@ -1150,6 +1213,7 @@ std::vector<int> LookPresets() {
 }
 
 int SaveLookPreset(int slot) {
+    SettingsFileGuard guard;
     if (slot <= 0) {
         std::vector<int> used = LookPresets();
         for (slot = 1; slot <= kMaxLookPresets && std::find(used.begin(), used.end(), slot) != used.end(); ++slot) {
@@ -1163,19 +1227,24 @@ int SaveLookPreset(int slot) {
 }
 
 void ApplyLookPreset(int slot) {
-    if (!SectionExists(LookSection(slot).c_str(), SettingsFile())) return;
-    SaveSettings();
-    CopyLookKeys(LookSection(slot).c_str(), L"General");
-    LoadSettings();
+    {
+        SettingsFileGuard guard;
+        if (!SectionExists(LookSection(slot).c_str(), SettingsFile())) return;
+        SaveSettings();
+        CopyLookKeys(LookSection(slot).c_str(), L"General");
+        LoadSettings();
+    }
     ApplySettings();
     Log(L"换上了外观方案 %d", slot);
 }
 
 void DeleteLookPreset(int slot) {
+    SettingsFileGuard guard;
     WritePrivateProfileStringW(LookSection(slot).c_str(), nullptr, nullptr, SettingsFile().c_str());
 }
 
 bool ExportSettings(const std::wstring& path) {
+    SettingsFileGuard guard;
     const std::wstring f = SettingsFile();
     if (IsSameIni(path, f)) return false;
     StagedIni staged(path);
@@ -1195,17 +1264,18 @@ bool ExportSettings(const std::wstring& path) {
 }
 
 bool ImportSettings(const std::wstring& path) {
+    std::unique_lock<std::recursive_mutex> lock(s_settingsFileLock);
     std::vector<wchar_t> buf(65536);
     DWORD n = GetPrivateProfileSectionW(L"General", buf.data(), static_cast<DWORD>(buf.size()), path.c_str());
     if (n == 0 || n == buf.size() - 2) return false;  // 没有设置或设置节太长、已被截断
     const std::wstring active = SettingsFile();
     if (IsSameIni(path, active)) {
         LoadSettings();
+        lock.unlock();
         ApplySettings();
         return true;
     }
     CreateDirectoryW(SettingsDir().c_str(), nullptr);
-    std::unique_lock<std::mutex> lock(s_settingsFileLock);
     StagedIni staged(active);
     const wchar_t* f = staged.Path();
     if (!*f || (!CopyFileW(active.c_str(), f, FALSE) && GetLastError() != ERROR_FILE_NOT_FOUND) ||
@@ -1262,24 +1332,26 @@ bool ImportSettings(const std::wstring& path) {
         }
     }
     if (!staged.Commit()) return false;
-    lock.unlock();
     LoadSettings();
+    lock.unlock();
     ApplySettings();
     Log(L"导入了设置：%ls", path.c_str());
     return true;
 }
 
 bool GetRestoreAutoHideFlag() {
+    SettingsFileGuard guard;
     return GetPrivateProfileIntW(L"State", L"RestoreAutoHide", 0, SettingsFile().c_str()) != 0;
 }
 
 void SetRestoreAutoHideFlag(bool value) {
+    SettingsFileGuard guard;
     EnsureUnicodeIni();
     WritePrivateProfileStringW(L"State", L"RestoreAutoHide", value ? L"1" : L"0", SettingsFile().c_str());
 }
 
 void SetDesktopIconsHiddenFlag(bool hidden) {
-    std::lock_guard<std::mutex> guard(s_settingsFileLock);
+    SettingsFileGuard guard;
     EnsureUnicodeIni();
     WritePrivateProfileStringW(L"State", L"DesktopIconsHidden", hidden ? L"1" : nullptr, SettingsFile().c_str());
 }
@@ -1300,7 +1372,14 @@ bool IsAutoStartEnabled() { return RunKeyExists() || AdminTask_Exists(); }
 
 void SetAutoStart(bool enabled) {
     // 管理员才能建、删最高权限的计划任务
-    bool useTask = enabled && g_settings.runAsAdmin && IsElevated() && AdminTask_Set(true);
+    const bool useTask = enabled && g_settings.runAsAdmin && IsElevated();
+    if (useTask && !AdminTask_Set(true)) {
+        // 更新任务失败时保留原任务和 Run 项，避免丢失已有的自启设置。
+        ShowTrayBalloon(Tr(L"开机自动启动"), Tr(L"创建计划任务失败，已保留原来的自启设置。"));
+        return;
+    }
+    const std::wstring exe = enabled && !useTask ? CurrentExePath() : std::wstring{};
+    if (enabled && !useTask && exe.empty()) return;
     if (!useTask) {
         if (IsElevated()) AdminTask_Set(false);
         else if (AdminTask_Exists()) AdminTask_DeleteElevated();
@@ -1309,9 +1388,7 @@ void SetAutoStart(bool enabled) {
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
         return;
     if (enabled && !useTask) {
-        wchar_t path[MAX_PATH] = {};
-        GetModuleFileNameW(nullptr, path, MAX_PATH);
-        std::wstring value = L"\"" + std::wstring(path) + L"\"";
+        std::wstring value = L"\"" + exe + L"\"";
         RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
                        static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
     } else {
@@ -1323,12 +1400,17 @@ void SetAutoStart(bool enabled) {
 void ApplySettings() {
     // 设置窗口开着时它在预览选中的语言（关掉时会换回设置里的），别在托盘菜单里点了开关就把它打乱
     if (!SettingsDialog_Hwnd()) SetUiEnglish(LanguageIsEnglish(g_settings.language));
-    if (s_nid.cbSize) {  // 托盘图标已经加上了：提示文字换成现在的语言
-        lstrcpynW(s_nid.szTip, Tr(L"TaskbarPopup：全屏隐藏任务栏 / 长按 Win 弹出"), ARRAYSIZE(s_nid.szTip));
-        UINT flags = s_nid.uFlags;
-        s_nid.uFlags = NIF_TIP;
-        Shell_NotifyIconW(NIM_MODIFY, &s_nid);
-        s_nid.uFlags = flags;
+    NOTIFYICONDATAW tipNid = {};
+    {
+        std::lock_guard<std::mutex> guard(s_trayLock);
+        if (s_nid.cbSize) {  // 托盘图标已经加上了：提示文字换成现在的语言
+            lstrcpynW(s_nid.szTip, Tr(L"TaskbarPopup：全屏隐藏任务栏 / 长按 Win 弹出"), ARRAYSIZE(s_nid.szTip));
+            tipNid = s_nid;
+        }
+    }
+    if (tipNid.cbSize) {
+        tipNid.uFlags = NIF_TIP;
+        Shell_NotifyIconW(NIM_MODIFY, &tipNid);
     }
     // 关着“最大化或全屏时隐藏任务栏”时，名单里有程序也要看着前台（只给名单里的程序藏任务栏）；一直隐藏任务栏时总要开着
     Fullscreen_SetEnabled(g_settings.autoHideOnFullscreen || !g_settings.includeApps.empty() || g_settings.alwaysHideTaskbar);
@@ -1376,7 +1458,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     SetUnhandledExceptionFilter(OnCrash);
     std::set_terminate([] {  // 未捕获的 C++ 异常不经过上面的过滤器
-        Tray_RepairVeil();
+        Tray_RepairVeil(true);
         Taskbar_EmergencyRestore();
         DesktopIcons_EmergencyShow();
         std::abort();
@@ -1405,6 +1487,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     RegisterClassExW(&wc);
     g_mainWnd = CreateWindowExW(WS_EX_TOOLWINDOW, kMainClass, L"TaskbarPopup", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
                                 instance, nullptr);
+    if (!g_mainWnd) {
+        if (s_trayIcon) DestroyIcon(s_trayIcon);
+        if (!s_keepGdiplus) Gdiplus::GdiplusShutdown(gdiplusToken);
+        if (SUCCEEDED(co)) CoUninitialize();
+        if (mutex) CloseHandle(mutex);
+        return 1;
+    }
     SendMessageW(g_mainWnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(s_trayIcon));
     s_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     // 以管理员身份运行时，资源管理器（普通权限）发来的消息默认会被拦下
@@ -1419,7 +1508,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     DiagnosticPopupState(false);
     DesktopIcons_RecoverLayoutAtStartup();
     ApplySettings();
-    if (g_settings.debugLog) Fullscreen_LogState();
+    if (g_debugLog) Fullscreen_LogState();
     if (!Hook_Install())
         MessageBoxW(nullptr, Tr(L"无法安装键盘钩子，长按 Win 功能不可用。"), L"TaskbarPopup", MB_ICONWARNING);
     AddTrayIcon();
@@ -1432,6 +1521,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
 
     Log(L"退出：结束后台线程");
+    Tray_Stop();
     Tray_RepairVeil();
     FloatWindows_Configure(false);
     Elevation_Shutdown();
@@ -1441,7 +1531,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     Volume_Release();
     Windows_ClearCache();
     if (s_trayIcon) DestroyIcon(s_trayIcon);
-    Gdiplus::GdiplusShutdown(gdiplusToken);
+    if (!s_keepGdiplus) Gdiplus::GdiplusShutdown(gdiplusToken);
     if (SUCCEEDED(co)) CoUninitialize();
     if (mutex) CloseHandle(mutex);
     Log(L"退出完成");

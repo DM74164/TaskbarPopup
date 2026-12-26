@@ -47,6 +47,12 @@ int main(int argc, char** argv) {
     } else if (name == "mixed-dpi") {
         CheckTrayMenuDpi(checks);
         CheckThumbnailDpi(checks);
+    } else if (name == "elevation") {
+        CheckElevation(checks);
+    } else if (name == "float-windows") {
+        CheckFloatWindows(checks);
+    } else if (name == "brightness") {
+        CheckBrightness(checks);
     } else {
         return 2;
     }

@@ -304,13 +304,18 @@ std::optional<GlassCapture::Result> GlassCapture::Take() {
 }
 
 void Glass::Prepare(int width, int height, const Gdiplus::RectF& panel, float radius) {
+    if (width <= 0 || height <= 0 || !(panel.Width > 0 && panel.Height > 0 && m_scale > 0)) {
+        m_texW = m_texH = 0;
+        m_texels.clear();
+        return;
+    }
     if (!m_texels.empty() && width == m_texW && height == m_texH && radius == m_texRadius && m_scale == m_texScale &&
         m_style == m_texStyle && panel.Equals(m_texPanel))
         return;
     m_texScale = m_scale;
     m_texStyle = m_style;
-    m_texW = std::max(0, width);
-    m_texH = std::max(0, height);
+    m_texW = width;
+    m_texH = height;
     m_texPanel = panel;
     m_texRadius = radius;
     m_texels.assign(static_cast<size_t>(m_texW) * m_texH, Texel{});
@@ -398,6 +403,7 @@ void Glass::SampleBevel(float x, float y, const Texel& t, float rgb[3]) const {
 }
 
 void Glass::Render(DWORD* pixels, POINT origin, int slide, int slideX) const {
+    if (!pixels || m_texels.empty()) return;
     // 大画布按行分段复用线程池。小画布直接画，避免排队比计算还慢。
     constexpr int kMaxWorkers = 4;
     static const int workers = std::clamp(static_cast<int>(std::thread::hardware_concurrency()), 1, kMaxWorkers);
@@ -560,7 +566,8 @@ void Glass::RenderRows(DWORD* pixels, POINT origin, int slide, int slideX, int r
             if (m_light ? lum < b : lum > b) ta = std::min(0.94f, std::max(ta, (b - lum) / (tintL - lum) * guard));
             float light = std::min(1.0f, t.light / 255.0f + t.gloss * sheen), cover = t.cover / 255.0f;
             float a = cover + t.shadow * shadowAlpha / 255.0f * (1 - cover);
-            DWORD out = static_cast<DWORD>(a * 255 + 0.5f) << 24;
+            const DWORD alphaByte = std::min<DWORD>(255, static_cast<DWORD>(a * 255 + 0.5f));
+            DWORD out = alphaByte << 24;
             float grain = 0;
             if (win11) {  // 亚克力上一点点颗粒：按面板上的位置固定，滑动时跟着面板走
                 unsigned n = static_cast<unsigned>(tx) * 374761393u + static_cast<unsigned>(ty) * 668265263u;
@@ -582,7 +589,9 @@ void Glass::RenderRows(DWORD* pixels, POINT origin, int slide, int slideX, int r
                 if (flip > 0.001f) col += (alt[k] - col) * flip;
                 col += (255 - col) * light;
                 if (win11) col += (borderTo - col) * (t.light * borderAlpha) + grain;
-                out |= static_cast<DWORD>(std::clamp(col * cover, 0.0f, 255.0f) + 0.5f) << (16 - 8 * k);
+                col = std::clamp(col, 0.0f, 255.0f);
+                const DWORD channel = std::min<DWORD>(alphaByte, static_cast<DWORD>(col * cover + 0.5f));
+                out |= channel << (16 - 8 * k);
             }
             row[x] = out;
         }

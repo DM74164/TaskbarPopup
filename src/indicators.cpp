@@ -137,7 +137,9 @@ bool Ime_Toggle(HWND window) {
     mode = native ? (mode & ~static_cast<DWORD_PTR>(IME_CMODE_NATIVE)) : (mode | IME_CMODE_NATIVE);
     if (!ImeControl(ime, IMC_SETCONVERSIONMODE, static_cast<LPARAM>(mode), done)) return false;
     bool now = false;
-    return ReadNative(window, now) && now != native;
+    if (!ReadNative(window, now)) return false;
+    if (now != native) return true;
+    return native && ImeControl(ime, IMC_SETOPENSTATUS, 0, done) && ReadNative(window, now) && !now;
 }
 
 }  // namespace app

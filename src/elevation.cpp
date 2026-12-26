@@ -7,10 +7,33 @@
 #include "common.h"
 
 #include <exdisp.h>
+#include <sddl.h>
 #include <shldisp.h>
 #include <shlguid.h>
+#include <taskschd.h>
 
 namespace app {
+
+std::wstring TokenUserSid(HANDLE token) {
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    if (!size) return {};
+    std::vector<BYTE> data(size);
+    if (!GetTokenInformation(token, TokenUser, data.data(), size, &size)) return {};
+    LPWSTR text = nullptr;
+    if (!ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(data.data())->User.Sid, &text) || !text) return {};
+    std::wstring sid(text);
+    LocalFree(text);
+    return sid;
+}
+
+std::wstring CurrentExePath() {
+    wchar_t path[MAX_PATH * 2] = {};
+    DWORD n = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+    if (!n || n >= ARRAYSIZE(path)) return {};
+    return std::wstring(path, n);
+}
+
 namespace {
 
 constexpr wchar_t kTaskName[] = L"TaskbarPopup";
@@ -27,22 +50,17 @@ struct Ref {
     T* operator->() const { return p; }
 };
 
-std::wstring ExePath() {
-    wchar_t path[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, path, MAX_PATH);
-    return path;
-}
-
 // 进程令牌的完整性级别（RID）。读不到返回 -1
 int IntegrityOf(HANDLE process) {
     HANDLE token = nullptr;
     if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return -1;
     int level = -1;
-    BYTE buf[64];
+    alignas(TOKEN_MANDATORY_LABEL) BYTE buf[64];
     DWORD size = 0;
     if (GetTokenInformation(token, TokenIntegrityLevel, buf, sizeof(buf), &size)) {
         PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf)->Label.Sid;
-        level = static_cast<int>(*GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1));
+        UCHAR count = *GetSidSubAuthorityCount(sid);
+        if (count > 0) level = static_cast<int>(*GetSidSubAuthority(sid, count - 1));
     }
     CloseHandle(token);
     return level;
@@ -51,11 +69,13 @@ int IntegrityOf(HANDLE process) {
 // 隐藏窗口运行 schtasks.exe，返回它的退出码（没能运行返回 -1）
 int RunSchtasks(const std::wstring& args) {
     wchar_t sys[MAX_PATH] = {};
-    GetSystemDirectoryW(sys, MAX_PATH);
-    std::wstring cmd = L"\"" + std::wstring(sys) + L"\\schtasks.exe\" " + args;
+    DWORD n = GetSystemDirectoryW(sys, ARRAYSIZE(sys));
+    if (!n || n >= ARRAYSIZE(sys)) return -1;
+    std::wstring exe = std::wstring(sys) + L"\\schtasks.exe";
+    std::wstring cmd = L"\"" + exe + L"\" " + args;
     STARTUPINFOW si = {sizeof(si)};
     PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+    if (!CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
         return -1;
     DWORD code = static_cast<DWORD>(-1);
     if (WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
@@ -145,18 +165,18 @@ void CALLBACK OnForeground(HWINEVENTHOOK, DWORD, HWND hwnd, LONG, LONG, DWORD, D
 }  // namespace
 
 bool IsElevated() {
-    static int cached = -1;
-    if (cached < 0) {
-        cached = 0;
+    static const bool elevated = [] {
+        bool result = false;
         HANDLE token = nullptr;
         if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
             TOKEN_ELEVATION e = {};
             DWORD size = 0;
-            if (GetTokenInformation(token, TokenElevation, &e, sizeof(e), &size)) cached = e.TokenIsElevated ? 1 : 0;
+            if (GetTokenInformation(token, TokenElevation, &e, sizeof(e), &size)) result = e.TokenIsElevated != 0;
             CloseHandle(token);
         }
-    }
-    return cached == 1;
+        return result;
+    }();
+    return elevated;
 }
 
 bool RunsAboveUs(HWND hwnd) {
@@ -184,7 +204,8 @@ void Elevation_Shutdown() {
 }
 
 bool RelaunchElevated() {
-    std::wstring exe = ExePath();
+    const std::wstring exe = CurrentExePath();
+    if (exe.empty()) return false;
     SHELLEXECUTEINFOW sei = {sizeof(sei)};
     sei.lpVerb = L"runas";
     sei.lpFile = exe.c_str();
@@ -196,7 +217,8 @@ bool RelaunchElevated() {
 }
 
 bool RelaunchUnelevated() {
-    if (ShellExecuteViaExplorer(ExePath(), kRestartArg)) return true;
+    const std::wstring exe = CurrentExePath();
+    if (!exe.empty() && ShellExecuteViaExplorer(exe, kRestartArg)) return true;
     Log(L"以普通权限重新启动失败");
     return false;
 }
@@ -283,33 +305,24 @@ bool AdminTask_Run() { return RunSchtasks(std::wstring(L"/Run /TN \"") + kTaskNa
 
 // 建任务时用的程序路径记在设置文件里，程序换了位置时就知道任务过时了
 bool AdminTask_MatchesExe() {
+    SettingsFileGuard guard;
     wchar_t path[MAX_PATH * 2] = {};
     GetPrivateProfileStringW(L"State", L"AdminTaskExe", L"", path, ARRAYSIZE(path), SettingsFile().c_str());
-    return *path && CompareStringOrdinal(path, -1, ExePath().c_str(), -1, TRUE) == CSTR_EQUAL;
+    return *path && CompareStringOrdinal(path, -1, CurrentExePath().c_str(), -1, TRUE) == CSTR_EQUAL;
 }
 
 namespace {
 void RememberTaskExe(const wchar_t* path) {
+    SettingsFileGuard guard;
     EnsureUnicodeIni();
     WritePrivateProfileStringW(L"State", L"AdminTaskExe", path, SettingsFile().c_str());
 }
-}  // namespace
 
-bool AdminTask_Set(bool enabled) {
-    if (!enabled) {
-        bool gone = !AdminTask_Exists() || RunSchtasks(std::wstring(L"/Delete /TN \"") + kTaskName + L"\" /F") == 0;
-        if (gone) {
-            RememberTaskExe(nullptr);
-            s_taskExists = 0;
-        }
-        return gone;
-    }
-    wchar_t domain[256] = {}, user[256] = {};
-    GetEnvironmentVariableW(L"USERDOMAIN", domain, 256);
-    GetEnvironmentVariableW(L"USERNAME", user, 256);
-    std::wstring account = XmlEscape(std::wstring(domain) + L"\\" + user);
+std::wstring LogonTaskXml(const std::wstring& sid, const std::wstring& exe) {
+    if (sid.empty() || exe.empty()) return {};
+    const std::wstring account = XmlEscape(sid);
     // 不能用 schtasks 的默认设置：用电池时不启动、运行 72 小时后强制结束、优先级偏低
-    std::wstring xml =
+    return
         L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
         L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
         L"<RegistrationInfo><Description>TaskbarPopup: start at logon as administrator</Description></RegistrationInfo>\r\n"
@@ -322,33 +335,67 @@ bool AdminTask_Set(bool enabled) {
         L"<IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>"
         L"<AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden>"
         L"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>\r\n"
-        L"<Actions Context=\"Author\"><Exec><Command>\"" + XmlEscape(ExePath()) + L"\"</Command></Exec></Actions>\r\n"
+        L"<Actions Context=\"Author\"><Exec><Command>\"" + XmlEscape(exe) + L"\"</Command></Exec></Actions>\r\n"
         L"</Task>\r\n";
+}
 
-    wchar_t tempDir[MAX_PATH] = {}, file[MAX_PATH] = {};
-    GetTempPathW(MAX_PATH, tempDir);
-    if (!GetTempFileNameW(tempDir, L"tbp", 0, file)) return false;
-    HANDLE h = CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    DWORD written = 0;
-    const WORD bom = 0xFEFF;
-    WriteFile(h, &bom, sizeof(bom), &written, nullptr);
-    WriteFile(h, xml.c_str(), static_cast<DWORD>(xml.size() * sizeof(wchar_t)), &written, nullptr);
-    CloseHandle(h);
-    int code = RunSchtasks(std::wstring(L"/Create /TN \"") + kTaskName + L"\" /XML \"" + file + L"\" /F");
-    DeleteFileW(file);
-    if (code != 0) Log(L"创建开机自启的计划任务失败（%d）", code);
-    if (code == 0) {
-        RememberTaskExe(ExePath().c_str());
-        s_taskExists = 1;
+// 直接把 XML 交给本机任务计划程序，不经临时目录，也不让另一个进程按路径重开文件。
+HRESULT RegisterLogonTask(const std::wstring& xml, TASK_CREATION mode) {
+    if (xml.empty()) return E_INVALIDARG;
+    // 与 levels.cpp 一样在本地定义 CLSID，避免为 GUID 引入额外的链接库。
+    constexpr CLSID scheduler = {0x0f87369f, 0xa4e5, 0x4cfc, {0xbd, 0x3e, 0x73, 0xe6, 0x15, 0x45, 0x72, 0xdd}};
+    Ref<ITaskService> service;
+    HRESULT hr = CoCreateInstance(scheduler, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&service.p));
+    if (FAILED(hr)) return hr;
+    VARIANT empty{};
+    hr = service->Connect(empty, empty, empty, empty);
+    if (FAILED(hr)) return hr;
+
+    Ref<ITaskFolder> root;
+    BSTR folder = SysAllocString(L"\\");
+    if (!folder) return E_OUTOFMEMORY;
+    hr = service->GetFolder(folder, &root.p);
+    SysFreeString(folder);
+    if (FAILED(hr)) return hr;
+
+    Ref<IRegisteredTask> task;
+    BSTR name = SysAllocString(kTaskName);
+    BSTR definition = SysAllocString(xml.c_str());
+    hr = name && definition ? root->RegisterTask(name, definition, mode, empty, empty,
+                                                 TASK_LOGON_INTERACTIVE_TOKEN, empty, &task.p)
+                            : E_OUTOFMEMORY;
+    SysFreeString(definition);
+    SysFreeString(name);
+    return hr;
+}
+}  // namespace
+
+bool AdminTask_Set(bool enabled) {
+    if (!enabled) {
+        bool gone = !AdminTask_Exists() || RunSchtasks(std::wstring(L"/Delete /TN \"") + kTaskName + L"\" /F") == 0;
+        if (gone) {
+            RememberTaskExe(nullptr);
+            s_taskExists = 0;
+        }
+        return gone;
     }
-    return code == 0;
+    const std::wstring exe = CurrentExePath();
+    const std::wstring xml = LogonTaskXml(TokenUserSid(GetCurrentProcessToken()), exe);
+    const HRESULT hr = RegisterLogonTask(xml, TASK_CREATE_OR_UPDATE);
+    if (FAILED(hr)) {
+        Log(L"创建开机自启的计划任务失败（0x%08lX）", static_cast<unsigned long>(hr));
+        return false;
+    }
+    RememberTaskExe(exe.c_str());
+    s_taskExists = 1;
+    return true;
 }
 
 // 普通权限时删不了最高权限的计划任务：弹 UAC 让 schtasks 去删
 bool AdminTask_DeleteElevated() {
     wchar_t sys[MAX_PATH] = {};
-    GetSystemDirectoryW(sys, MAX_PATH);
+    DWORD n = GetSystemDirectoryW(sys, ARRAYSIZE(sys));
+    if (!n || n >= ARRAYSIZE(sys)) return false;
     std::wstring exe = std::wstring(sys) + L"\\schtasks.exe";
     std::wstring args = std::wstring(L"/Delete /TN \"") + kTaskName + L"\" /F";
     SHELLEXECUTEINFOW sei = {sizeof(sei)};

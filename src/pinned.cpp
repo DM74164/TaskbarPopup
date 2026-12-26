@@ -148,6 +148,7 @@ std::shared_ptr<Gdiplus::Bitmap> BitmapFromDib(HBITMAP hbmp) {
     DIBSECTION ds = {};
     if (GetObjectW(hbmp, sizeof(ds), &ds) != sizeof(ds) || ds.dsBm.bmBitsPixel != 32 || !ds.dsBm.bmBits) return nullptr;
     int w = ds.dsBm.bmWidth, h = ds.dsBm.bmHeight;
+    if (w <= 0 || h <= 0 || ds.dsBm.bmWidthBytes / 4 < w) return nullptr;
     bool bottomUp = ds.dsBmih.biHeight > 0;
     auto bmp = std::make_shared<Gdiplus::Bitmap>(w, h, PixelFormat32bppPARGB);
     Gdiplus::Rect rect(0, 0, w, h);
@@ -224,7 +225,10 @@ bool DescribeItem(const std::wstring& parsingName, int iconPx, std::wstring& nam
             factory->Release();
         }
         if (!icon) icon = IconFromImageList(item, iconPx);
-        s_iconCache[key] = icon;
+        if (icon) {
+            if (s_iconCache.size() >= 256) s_iconCache.clear();
+            s_iconCache[key] = icon;
+        }
     }
     item->Release();
     return true;

@@ -438,7 +438,7 @@ void OpenFileLocation(const std::wstring& path) {
     size_t slash = path.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return;
     auto* job = new LocationJob{path.substr(0, slash), path.substr(slash + 1)};
-    if (job->folder.size() == 2) job->folder += L"\\";  // C: → C:\（根目录）
+    if (job->folder.size() == 2 && job->folder[1] == L':') job->folder += L"\\";  // C: → C:\（根目录）
     AllowSetForegroundWindow(ASFW_ANY);
     HANDLE thread = CreateThread(nullptr, 0, OpenLocationThread, job, 0, nullptr);
     if (thread) {

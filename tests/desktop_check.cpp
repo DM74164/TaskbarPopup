@@ -141,6 +141,12 @@ void RecordDesktopHidden(bool hidden) {
 
 void CheckDesktopRestore(Checks& checks) {
     using namespace app;
+    const RECT area{-32, -16, 0, 0};
+    std::vector<BYTE> mask(32 * 16, 0);
+    MarkIconCell(mask, area, {LONG_MAX, -1}, {40, 40});
+    checks.Expect(std::count(mask.begin(), mask.end(), BYTE{1}) == 0, "an old off-screen icon cannot mark another row");
+    MarkIconCell(mask, area, {-1, -1}, {40, 40});
+    checks.Expect(std::count(mask.begin(), mask.end(), BYTE{1}) == 81, "icon cells clip at the last row and column");
     struct BlockedGrid {
         std::vector<POINT> requests;
 

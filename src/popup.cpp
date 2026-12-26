@@ -1899,19 +1899,19 @@ void ApplyFreeLayout(Layout& L) {
                 float gap = Px(16), seg = (B.Width - (cnt - 1) * gap) / cnt, x0 = B.X + k * (seg + gap), x1 = x0 + seg;
                 float cy = B.Y + B.Height / 2, icon = Px(30);
                 sl = Slider{RectF(x0, cy - icon / 2, icon, icon), x0 + icon + Px(10), x1 - Px(10), cy};
-                float t = std::min(B.Height, Px(kPillW));
-                if (capsule) MakeCapsule(sl, RectF(x0, cy - t / 2, seg, t), false);
+                float thickness = std::min(B.Height, Px(kPillW));
+                if (capsule) MakeCapsule(sl, RectF(x0, cy - thickness / 2, seg, thickness), false);
             } else {
                 float icon = Px(24), cx = B.X + B.Width * (2 * k + 1) / (2 * cnt), iconY = B.GetBottom() - icon;
                 sl = Slider{RectF(cx - icon / 2, iconY, icon, icon), iconY - Px(10), B.Y + Px(10), cx};
                 sl.vertical = true;
-                float t = std::min(B.Width / cnt - Px(6), Px(kPillW));
-                if (capsule) MakeCapsule(sl, RectF(cx - t / 2, B.Y, t, B.Height), true);
+                float thickness = std::max(1.0f, std::min(B.Width / cnt - Px(6), Px(kPillW)));
+                if (capsule) MakeCapsule(sl, RectF(cx - thickness / 2, B.Y, thickness, B.Height), true);
             }
         }
     }
     // Wi-Fi 蓝牙：框横着长就排一行，竖着长就排一列，平分框的长度
-    if (s_freePresent[kFreeRadios]) {
+    if (s_freePresent[kFreeRadios] && s_radioCount > 0) {
         B = FreeRect(kFreeRadios);
         bool row = B.Width >= B.Height;
         float each = ((row ? B.Width : B.Height) - (s_radioCount - 1) * L.radioGap) / s_radioCount;
@@ -3857,7 +3857,7 @@ void ScaleRelayout() {
 
 // 诊断：弹出动画放完时窗口在不在屏幕上、中间那一点是不是被别的窗口盖着
 void LogShown() {
-    if (!g_settings.debugLog || !s_hwnd) return;
+    if (!g_debugLog || !s_hwnd) return;
     RECT wr = {};
     GetWindowRect(s_hwnd, &wr);
     RECT panel = PanelRectAt(s_L, s_pos);
@@ -4511,6 +4511,7 @@ void ShowAudioMenu() {
     enum { kCmdSound = 1, kCmdDevice = 100 };
     std::vector<AudioDevice> devices = Volume_Devices();
     HMENU menu = CreatePopupMenu();
+    if (!menu) return;
     if (devices.empty()) AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, Tr(L"没有可用的播放设备"));
     for (size_t i = 0; i < devices.size(); ++i)
         AppendMenuW(menu, MF_STRING | (devices[i].current ? MF_CHECKED : 0), kCmdDevice + i, MenuText(devices[i].name).c_str());
@@ -4608,11 +4609,12 @@ void ShowItemMenu(int idx, POINT at, HWND selected = nullptr) {
         if (screens.size() == 2) {
             AppendMenuW(menu, MF_STRING, kCmdMoveTo + (screens[0] == here ? 1 : 0), Tr(L"移到另一块屏幕"));
         } else if (screens.size() > 2) {
-            HMENU sub = CreatePopupMenu();
-            for (size_t i = 0; i < screens.size(); ++i)
-                AppendMenuW(sub, MF_STRING | (screens[i] == here ? MF_GRAYED : 0), kCmdMoveTo + i,
-                            MenuText(MonitorLabel(screens[i])).c_str());
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), Tr(L"移到另一块屏幕"));
+            if (HMENU sub = CreatePopupMenu()) {
+                for (size_t i = 0; i < screens.size(); ++i)
+                    AppendMenuW(sub, MF_STRING | (screens[i] == here ? MF_GRAYED : 0), kCmdMoveTo + i,
+                                MenuText(MonitorLabel(screens[i])).c_str());
+                if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sub), Tr(L"移到另一块屏幕"))) DestroyMenu(sub);
+            }
         }
         if (!exeName.empty())
             AppendMenuW(menu, MF_STRING | (IsExceptionExe(exeName) ? MF_CHECKED : 0), kCmdExclude,
@@ -5256,6 +5258,7 @@ void CancelEditDrag() {
 }
 
 void UndoEdit() {
+    if (!s_editSession) return;
     auto& edit = *s_editSession;
     if (edit.beforeAction || edit.undo.empty()) return;
     EditLayout previous = std::exchange(edit.draft, std::move(edit.undo.back()));
@@ -6294,7 +6297,7 @@ void DragFreeScale(POINT screen) {
     bool right, top;
     HandleCorner(right, top);
     float w = b0.w + (right ? dx : -dx), h = b0.h + (top ? -dy : dy);
-    if (GetKeyState(VK_SHIFT) & 0x8000) {
+    if ((GetKeyState(VK_SHIFT) & 0x8000) && b0.w > 0 && b0.h > 0) {
         float k = std::max(w / b0.w, h / b0.h);
         w = b0.w * k;
         h = b0.h * k;
@@ -6907,15 +6910,15 @@ void DrawEditFrame(Graphics& g) {
     }
     // 窗口格子之间的缝：鼠标在窗口那段上、正拖着缝时，每条缝里一根小竖条（竖排时是横条），指着、拖着的那根大一点
     if (s_gapDrag >= 0 || (!busy && s_hoverModule == kModWindows)) {
-        const Layout& L = s_L;
         bool v = Vertical();
         PointF shift = ModuleShift(kModWindows);
         float c = L.modC[kModWindows] + (v ? shift.X : shift.Y);
         for (int idx = s_first + 1; idx < s_first + s_visible && idx < ItemCount(); ++idx) {
             bool hot = idx == s_gapDrag || (s_gapDrag < 0 && s_editHover == kPartGap && idx == s_hoverGap);
-            float len = L.wTile * (hot ? 0.5f : 0.34f), th = hot ? Px(4) : Px(3), at = GapCenter(idx);
-            RectF bar = v ? RectF(c - len / 2, at - th / 2, len, th) : RectF(at - th / 2, c - len / 2, th, len);
-            FillRound(g, bar, th / 2, hot ? accent : Colors().subtle);
+            float length = L.wTile * (hot ? 0.5f : 0.34f), width = hot ? Px(4) : Px(3), at = GapCenter(idx);
+            RectF gap = v ? RectF(c - length / 2, at - width / 2, length, width)
+                          : RectF(at - width / 2, c - length / 2, width, length);
+            FillRound(g, gap, width / 2, hot ? accent : Colors().subtle);
         }
     }
     // 自由布局里拖着模块：松开会落在哪（虚线框），对齐到的参考线
@@ -6959,13 +6962,13 @@ void DrawEditFrame(Graphics& g) {
     if (handle >= 0 && EditPartShown(handle)) {
         PointF h = HandlePoint(handle);
         bool hot = s_scaleModule == handle || s_editHover == kPartHandle + handle;
-        float r = hot ? Px(6.5f) : Px(5);
+        float radius = hot ? Px(6.5f) : Px(5);
         SolidBrush shadow(Color(60, 0, 0, 0));
-        g.FillEllipse(&shadow, h.X - r, h.Y - r + Px(1), 2 * r, 2 * r);
+        g.FillEllipse(&shadow, h.X - radius, h.Y - radius + Px(1), 2 * radius, 2 * radius);
         SolidBrush fill(accent);
-        g.FillEllipse(&fill, h.X - r, h.Y - r, 2 * r, 2 * r);
+        g.FillEllipse(&fill, h.X - radius, h.Y - radius, 2 * radius, 2 * radius);
         Pen rim(Color(255, 255, 255, 255), std::max(1.0f, Px(1.5f)));
-        g.DrawEllipse(&rim, h.X - r, h.Y - r, 2 * r, 2 * r);
+        g.DrawEllipse(&rim, h.X - radius, h.Y - radius, 2 * radius, 2 * radius);
     }
 }
 
@@ -7071,20 +7074,19 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (activation == WA_INACTIVE && s_open) {
-                if (s_hoverOpen) {
-                    s_hideAlone = true;
-                    HideOne(L"碰边栏失去焦点，收起");
-                    return 0;
-                }
                 HWND to = reinterpret_cast<HWND>(lParam);
                 if (!to) to = GetForegroundWindow();
-                // 刚弹出就失去前台，又没按着鼠标键（不是用户点了别处）：点别处收起后再弹出时，
-                // 前台可能马上又被刚才点过的窗口拿回去，看起来就像这次长按没反应。抢回来一次
+                // 刚弹出就失去前台，又没按着鼠标键（不是用户点了别处）：点别处收起后再弹出或碰边刚弹出时，
+                // 前台可能马上又被刚才点过的窗口拿回去，看起来就像没反应或闪退。抢回来一次
                 if (!s_refocused && NowMs() - s_shownAt < kRefocusMs && !MouseButtonDown()) {
                     s_refocused = true;
                     Log(L"迷你任务栏刚弹出就失去前台（换成 %ls %ls），抢回来", GetClassNameStr(to).c_str(),
                         GetProcessPath(to).c_str());
-                    SetTimer(hwnd, kTimerRefocus, kRefocusDelayMs, nullptr);
+                    if (SetTimer(hwnd, kTimerRefocus, kRefocusDelayMs, nullptr)) return 0;
+                }
+                if (s_hoverOpen) {
+                    s_hideAlone = true;
+                    HideOne(L"碰边栏失去焦点，收起");
                     return 0;
                 }
                 Popup_Hide(L"失去焦点，收起");
@@ -7137,9 +7139,19 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (wParam == kTimerRefocus) {
                 KillTimer(hwnd, kTimerRefocus);
                 const HWND fg = GetForegroundWindow();
-                if (s_open && fg != hwnd) {
+                if (s_open && s_refocused && fg != hwnd && !s_trayMode && !s_startMode && !s_menuOpen) {
+                    const int peer = PanelOf(fg);
+                    if (peer >= 0 && PeerOpen(peer)) return 0;
+                    auto dismiss = [&](const wchar_t* reason) {
+                        if (s_hoverOpen) {
+                            s_hideAlone = true;
+                            HideOne(reason);
+                        } else {
+                            Popup_Hide(reason);
+                        }
+                    };
                     if (IsFullscreenApp(fg)) {
-                        Popup_Hide(L"前台是全屏应用，收起");
+                        dismiss(L"前台是全屏应用，收起");
                         return 0;
                     }
                     if (!SetForegroundWindow(hwnd)) ForceForeground(hwnd);
@@ -7147,7 +7159,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                         SetFocus(hwnd);
                     } else {
                         Log(L"迷你任务栏没抢回前台，收起");
-                        Popup_Hide(L"恢复焦点失败，收起");
+                        dismiss(L"恢复焦点失败，收起");
                     }
                 }
             } else if (wParam == kTimerPreview) {
@@ -7200,10 +7212,11 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             return 0;
 
-        case WM_APP_BRIGHTNESS:
-            if (reinterpret_cast<HMONITOR>(lParam) == s_monitor && s_drag != kBrightTrack &&
-                !(s_brightnessEdited && static_cast<INT_PTR>(wParam) >= 0)) {
-                int value = static_cast<int>(static_cast<INT_PTR>(wParam));
+        case WM_APP_BRIGHTNESS: {
+            const auto result = Brightness_Result(wParam);
+            if (result && reinterpret_cast<HMONITOR>(lParam) == s_monitor && s_drag != kBrightTrack &&
+                !(s_brightnessEdited && *result >= 0)) {
+                const int value = *result;
                 s_brightness = value < 0 ? -1 : std::min(value, 100);
                 if (value >= 0) RememberBrightness(s_monitor, s_brightness);
                 else
@@ -7213,6 +7226,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 Redraw();
             }
             return 0;
+        }
 
         case WM_MOUSEMOVE: {
             int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
@@ -8467,7 +8481,8 @@ std::wstring Popup_DiagnosticPerformance() {
 void Popup_OnMouseDown(POINT screen, DWORD messageTime) {
     const HWND target = GetAncestor(WindowFromPoint(screen), GA_ROOT);
     const ULONGLONG now = GetTickCount64();
-    const DWORD clickAge = static_cast<DWORD>(now) - messageTime;
+    const LONG clickDelta = static_cast<LONG>(static_cast<DWORD>(now) - messageTime);
+    const DWORD clickAge = clickDelta < 0 ? 0 : static_cast<DWORD>(clickDelta);
     bool dismiss = false;
     for (int panel : kPanelSlots) {
         InPanel in(panel);

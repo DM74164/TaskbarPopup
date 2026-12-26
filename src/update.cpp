@@ -273,8 +273,11 @@ Result Fetch() {
         return r;
     }
     DWORD status = 0, size = sizeof(status);
-    WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
-                        &status, &size, WINHTTP_NO_HEADER_INDEX);
+    if (!WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                             &status, &size, WINHTTP_NO_HEADER_INDEX)) {
+        r.error = NetError(L"读取回应");
+        return r;
+    }
     if (status != 200) {
         Log(L"检查更新：服务器返回 %lu", status);
         if (status == 404) {
@@ -334,6 +337,7 @@ DWORD WINAPI CheckThread(void*) {
 }
 
 Version NotifiedVersion() {
+    SettingsFileGuard guard;
     wchar_t buf[64] = {};
     GetPrivateProfileStringW(L"State", L"UpdateNotified", L"", buf, ARRAYSIZE(buf), SettingsFile().c_str());
     Version v;
@@ -342,6 +346,7 @@ Version NotifiedVersion() {
 }
 
 void SetNotifiedVersion(const Version& v) {
+    SettingsFileGuard guard;
     EnsureUnicodeIni();
     WritePrivateProfileStringW(L"State", L"UpdateNotified", VersionText(v).c_str(), SettingsFile().c_str());
 }
