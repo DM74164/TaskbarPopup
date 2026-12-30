@@ -6,7 +6,7 @@ A Windows 10/11 taskbar enhancement. Hide the system taskbar when a window is ma
 
 ![TaskbarPopup demo showing the bottom mini taskbar, all three bars, and F2 edit mode](docs/demo/en/current.png)
 
-[Download for x64 or ARM64](../../releases) · [Full demo video](https://youtu.be/nTGIbGz5Qlw)
+[Download for x64 or ARM64](../../releases)
 
 ## Quick start
 
@@ -26,24 +26,44 @@ You can also open the mini taskbar by resting the pointer on an enabled screen e
 
 ### Apps and windows
 
-Pinned apps join the window list when opened and return to their pinned positions when the last window closes. Multiple windows from the same app share a stacked icon. Hover or click to see thumbnails, hover a thumbnail for a larger preview, and click it to switch windows or its **×** to close the window. Scroll to change thumbnail pages.
+Pinned apps join the window list when opened and return to their pinned positions when the last window closes. Multiple windows from the same app share a stacked icon by default. Hover or click to see thumbnails, hover a thumbnail for a larger preview, and click it to switch windows or its **×** to close the window. Under **Mini taskbar → Windows & search**, you can turn off grouping and set the preview delay from 0 to 1,500 ms.
 
 | Action | Result |
 | --- | --- |
 | Click an app icon | Launch the app or switch windows. Click an active window's icon to minimize it |
 | **Shift** + click | Open another window |
+| Drag a running window icon | Drop on another window to reorder open windows or whole stacks for this session. Drop on another display to move the window represented by the icon |
+| Scroll over an app icon | Switch between windows of the same app. Scroll over the thumbnails to change preview pages |
+| Right-click a window → Snap to area | Choose halves, corners, thirds, fourths, or a custom split. For a stack, select a window under **Window actions** first |
+| Hold **Shift** and drag a window icon | Choose a layout at the top of the target display. Release to snap or press **Esc** to cancel |
+| Right-click a window → Always on top / Window opacity | Toggle the topmost state or choose 100%, 85%, 70%, or 50% opacity. Apps that manage their own layered windows may reject opacity changes |
 | Middle-click or **Delete** | Close a window. For stacked icons, first choose which window to close |
 | Arrow keys or **Tab**, then **Enter** | Select and open. On a stack, choose a window by title |
 | Start typing | Search windows, pinned apps, and Start menu programs. Press **Enter** to open |
 | Right-click an app icon | Open recent files, a new window, the file location, or other actions. Right-click Start for Win+X |
 | **Esc** | Clear the search, then close the mini taskbar on the next press |
 
+**Search** supports initials, full pinyin, and partial matches. Try `wx` or `weixin` for 微信, `jisuanqi` for 计算器, `vsc` for Visual Studio Code, or `chrm` for Chrome. Use `weixinwork` for a mixed title like 微信 Work. Full pinyin uses the Windows ICU transliterator. Systems without it retain initials and full pinyin for selected common names. Some characters have multiple readings.
+
+Type a settings name such as **Sound settings** or **Bluetooth settings** to open Windows Settings. Type `=2*(3+4)` to calculate and press **Enter** to copy the answer. Among similar matches, the mini taskbar favors recent and frequent choices. Turn off this preference or clear its history under **Mini taskbar → Windows & search**.
+
+### Enhancements
+
+Open **Enhancements** from the TaskbarPopup tray menu or **Mini taskbar → Windows & search**.
+
+- **Window placement** offers optional edge previews. Drag to a side for a half, a corner for a quarter, or the top or bottom edge for a third. The left side of a custom split can take 20% to 80%. Position memory is off by default. When enabled, it restores the first eligible resizable window of a returning app to its previous display and relative position. Windows already open at startup or resume stay in place.
+- **Search aliases** take one line each, such as `np=Notepad`. A complete alias expands into a search term. Optionally include the latest 80 Windows Recent shortcuts and the Desktop, Documents, Downloads, Pictures, Music, and Videos folders. This option is off by default.
+- **Icons and animation** use a line for the foreground window, a dot for background windows, and a hollow ring when all windows are minimized. A red badge can indicate a flashing app. Enable nearby icon magnification, accent color from the active app, or reduced effects on battery power. Adjust speed, bounce, and fade independently. A manual accent color takes precedence.
+
 Double-click a small floating window or use a custom hotkey to keep it visible when switching to a fullscreen window. Settings can also keep pinned windows above all other windows.
 
 ### Tray icons and system controls
 
 - **Tray icons** are stacked four at a time by default. Use the wheel or arrow keys to change pages, or choose **In a row** under **Status & controls → Tray icons**. Right-click an icon to open its app's tray menu.
-- **Hide a tray icon** by holding it for about 0.2 seconds, dragging it past all bars, and releasing it. Drop it back on a bar or press **Esc** to cancel. Hidden icons are remembered, and **Ctrl+Z** restores them, most recent first.
+- **Tray manager** lists icons from the Windows tray overflow. Pin favorites to the front, show only pinned icons, or restore individual icons under **Hidden**. **Icons per row** accepts auto or a limit from 1 to 16, subject to the space available.
+- Choose **…** beside an icon to rename it, assign a group, enable change alerts, or exempt it from folding. Drop an icon on another group to join it. Pinned and unpinned icons remain separate. Alerts compare the icon and tooltip snapshots available from Windows. They can be delayed and do not give unread counts.
+- Set **Fold unused icons** in **Enhancements** to the number of days since last use in the mini taskbar. Zero disables folding. Pinned and exempt icons stay visible. Restore folded icons in **Tray manager → Folded**.
+- **Reorder or hide** an icon by holding it for about 0.2 seconds and dragging. Drop it on another icon in the same group to reorder pinned or unpinned icons separately. Scroll while dragging to change pages. Press **Esc** to cancel. Drop outside all bars to hide an icon and use **Ctrl+Z** to undo in reverse order. Multiple instances are managed separately. Only icons with stable identifiers keep their preferences across app restarts.
 - **Volume and brightness** adjust by dragging or scrolling. Right-click volume to choose an output device. Both sliders support a capsule style.
 - **Wi-Fi and Bluetooth** toggle on click and open their network or device lists on right-click. Click media artwork for playback controls or click the input indicator to switch input mode. The mini taskbar can also show the clock and battery status.
 
@@ -67,7 +87,7 @@ Press **F2** while the mini taskbar is open, or choose **Edit** under **Size & p
 - **Displays** controls which displays hide their taskbars and which windows the mini taskbar shows. The mini taskbar follows the mouse by default, or can follow the active window. Right-click a window icon to move it to another display.
 - **Per-display placement** can be enabled under **Size & position**. Position and alignment apply to the display that hosts the Settings window.
 
-Settings are saved automatically in `%APPDATA%\TaskbarPopup\settings.ini`. Press **Ctrl+Tab** to change categories or **PgUp / PgDn** to switch tabs within a category. Automatic update checks are off by default. When enabled, they check daily and notify you of new releases.
+Settings are saved automatically in `%APPDATA%\TaskbarPopup\settings.ini`. Search terms are never written to settings. Usage history, window positions, and tray activity times stay on this PC. Settings exports include custom aliases, tray labels, and groups. Press **Ctrl+Tab** to change categories or **PgUp / PgDn** to switch tabs within a category. Automatic update checks are off by default. When enabled, they check daily and notify you of new releases.
 
 ## Compatibility and troubleshooting
 
@@ -77,7 +97,7 @@ Settings are saved automatically in `%APPDATA%\TaskbarPopup\settings.ini`. Press
 - **Media and input mode.** Playback controls rely on media information from Windows. Some third-party IMEs require their own shortcut to switch input modes.
 - **Missing taskbar.** If the taskbar is missing after a forced exit, start TaskbarPopup again.
 
-To report an issue, reproduce it and choose **Copy diagnostic summary** from the tray menu. For more detail, turn on **Record diagnostic log**, reproduce the issue, and choose **Open diagnostic log folder** to find `debug.log`.
+Open **Performance** from the tray menu to see the latest first frame for each bar, search processing time, CPU use while hidden and open, memory, handles, and background refresh counts. CPU percentages are relative to one logical processor. To report an issue, reproduce it and choose **Copy diagnostic summary**. For more detail, turn on **Record diagnostic log**, reproduce the issue, and choose **Open diagnostic log folder** to find `debug.log`.
 
 ## Build from source
 
