@@ -25,10 +25,12 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <string_view>
 #include <utility>
 
 namespace app {
+std::atomic<unsigned> g_trayScans{0};
 
 namespace {
 
@@ -63,8 +65,16 @@ std::wstring Lower(std::wstring s) {
 
 std::mutex s_lock;
 std::vector<TrayApp> s_apps;       // 最近一次读到的（s_lock 保护）
+// 仅保留共享过注册记录的实例键，不持有旧图标。重建 Explorer 缓存时仍可识别幸存的实例。
+std::map<std::wstring, std::vector<std::wstring>> s_sharedRecords;  // s_lock 保护
 bool s_loading = false;          // 由 s_lock 保护
 bool s_refreshQueued = false;
+ULONGLONG s_lastScan = 0;
+unsigned s_quietScans = 0, s_epoch = 0;
+std::map<ULONGLONG, ULONGLONG> s_lastUse;
+bool s_seenLoaded = false, s_seenDirty = false;
+std::map<std::wstring, ULONGLONG> s_states;
+ULONGLONG s_lastAlert = 0;
 HANDLE s_loadThread = nullptr;   // 由 s_lock 保护
 std::atomic<bool> s_stopping{false};
 // 解好的图标：快照没变就接着用，不用每次都解 PNG（只在读的线程里用，同一时间只有一个在读）
@@ -539,6 +549,9 @@ bool LoadFromToolbar(std::vector<TrayApp>& apps) {
 }
 
 std::vector<TrayApp> Load() {
+    // 只在两轮扫描之间清理，LargeFor 比较大小图标时仍持有缓存内的指针。
+    if (s_exeIconCache.size() > 256) s_exeIconCache.clear();
+    if (s_iconCache.size() > 256) s_iconCache.clear();
     std::vector<TrayApp> apps;
     if (!LegacyTray() || !LoadFromToolbar(apps)) {
         if (s_stopping) return {};
@@ -571,13 +584,54 @@ std::vector<TrayApp> Load() {
     return apps;
 }
 
+std::wstring TrayInstance(const TrayApp& app, const std::wstring& path) {
+    if (!app.ownerStart || !app.iconId.hWnd) return {};
+    return path + std::to_wstring(app.ownerStart) + L'|' +
+           std::to_wstring(reinterpret_cast<UINT_PTR>(app.iconId.hWnd)) + L'|' + std::to_wstring(app.iconId.uID);
+}
+
+// 在发布扫描结果时判断歧义，即使两次扫描之间界面没有读取过托盘也不能漏掉。
+void PublishTray(std::vector<TrayApp> apps) {
+    decltype(s_sharedRecords) shared;
+    for (const auto& app : apps) {
+        if (app.trayRecord.empty()) continue;
+        const auto path = Lower(app.exe) + L'|';
+        shared[path + L"R|" + app.trayRecord].push_back(TrayInstance(app, path));
+    }
+    // 只剩一个账号时仍按实例匹配，直到参与共享的实例全部退出。
+    for (auto it = shared.begin(); it != shared.end();) {
+        const auto previous = s_sharedRecords.find(it->first);
+        if (it->second.size() == 1 &&
+            (previous == s_sharedRecords.end() ||
+             std::find(previous->second.begin(), previous->second.end(), it->second.front()) == previous->second.end()))
+            it = shared.erase(it);
+        else
+            ++it;
+    }
+    s_sharedRecords.swap(shared);
+    s_apps = std::move(apps);
+}
+
 DWORD WINAPI LoadThread(LPVOID) {
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);  // SHGetFileInfo 要
     for (;;) {
         if (s_stopping) break;
+        unsigned epoch;
+        {
+            std::lock_guard<std::mutex> guard(s_lock);
+            epoch = s_epoch;
+        }
         std::vector<TrayApp> apps = Load();
+        ++g_trayScans;
         std::lock_guard<std::mutex> guard(s_lock);
-        if (!s_stopping) s_apps = std::move(apps);
+        if (!s_stopping && epoch == s_epoch) {
+            const bool same = apps.size() == s_apps.size() && std::equal(apps.begin(), apps.end(), s_apps.begin(),
+                [](const TrayApp& a, const TrayApp& b) { return Tray_SameIcon(a,b) && a.name == b.name; });
+            s_quietScans = same ? std::min(8u, s_quietScans + 1) : 0;
+            PublishTray(std::move(apps));
+            s_lastScan = GetTickCount64();
+            if (g_mainWnd) PostMessageW(g_mainWnd, WM_APP_TRAY_READY, 0, 0);
+        }
         if (s_stopping || !s_refreshQueued) {
             s_loading = false;
             break;
@@ -1332,6 +1386,26 @@ void StartJob(Job* job) {
 
 bool Tray_IsCurrentCleanup(WPARAM serial) { return serial > 2 && s_clickSerial == serial && !s_clicking; }
 
+void Tray_Request(bool idle) {
+    if (!g_mainWnd) return;
+    {
+        std::lock_guard<std::mutex> guard(s_lock);
+        const ULONGLONG interval = !idle ? 2200 : SavingPower() ? 120000 :
+            s_quietScans >= 5 ? 60000 : s_quietScans >= 2 ? 30000 : 14000;
+        if (s_loading || (s_lastScan && GetTickCount64() - s_lastScan < interval)) return;
+    }
+    Tray_Refresh();
+}
+
+void Tray_Reset() {
+    std::lock_guard<std::mutex> guard(s_lock);
+    ++s_epoch;
+    s_lastScan = s_quietScans = 0;
+    s_states.clear();
+    s_apps.clear();
+    if (s_loading) s_refreshQueued = true;
+}
+
 void Tray_Refresh() {
     std::lock_guard<std::mutex> guard(s_lock);
     if (s_stopping) return;
@@ -1368,6 +1442,7 @@ void Tray_Stop() {
     std::lock_guard<std::mutex> guard(s_lock);
     s_loading = false;
     s_apps.clear();
+    s_sharedRecords.clear();
     s_iconCache.clear();
     s_exeIconCache.clear();
 }
@@ -1394,38 +1469,323 @@ HiddenIdentity HideIdentity(const TrayApp& app) {
         StringFromGUID2(app.iconId.guidItem, guid, ARRAYSIZE(guid));
         id.stable = path + L"G|" + guid;
     } else if (!app.trayRecord.empty()) {
-        // 一个注册表记录可能对应同一应用的多个窗口。能唯一定位时才按记录长期保存。
-        const auto count = std::count_if(s_apps.begin(), s_apps.end(), [&](const TrayApp& other) {
-            return other.trayRecord == app.trayRecord && _wcsicmp(other.exe.c_str(), app.exe.c_str()) == 0;
-        });
-        if (count <= 1) id.stable = path + L"R|" + app.trayRecord;
+        const auto record = path + L"R|" + app.trayRecord;
+        if (!s_sharedRecords.count(record)) id.stable = record;
     }
-    if (app.ownerStart && app.iconId.hWnd) {
-        id.instance = path + std::to_wstring(app.ownerStart) + L'|' +
-                      std::to_wstring(reinterpret_cast<UINT_PTR>(app.iconId.hWnd)) + L'|' +
-                      std::to_wstring(app.iconId.uID);
-    }
+    id.instance = TrayInstance(app, path);
     return id;
 }
 
 }  // namespace
 
-std::vector<TrayApp> Tray_Hidden() {
+bool Tray_Loading() {
     std::lock_guard<std::mutex> guard(s_lock);
-    std::vector<TrayApp> hidden;
+    return s_loading;
+}
+
+namespace {
+ULONGLONG TrayTime() {
+    FILETIME t{};
+    GetSystemTimeAsFileTime(&t);
+    return ((static_cast<ULONGLONG>(t.dwHighDateTime) << 32) | t.dwLowDateTime) / 10000000;
+}
+
+ULONGLONG TrayHash(std::wstring_view identity) {
+    ULONGLONG id = 14695981039346656037ULL;
+    for (wchar_t c : identity) id = (id ^ c) * 1099511628211ULL;
+    return id;
+}
+
+ULONGLONG TrayKey(std::wstring_view key) {
+    const auto sep = key.find(L'<');
+    return TrayHash(sep == 0 ? key.substr(1) : key.substr(0, sep));
+}
+
+void LoadTrayTimes() {
+    if (s_seenLoaded || !g_settings.extra.foldDays) return;
+    s_seenLoaded = true;
+    SettingsFileGuard guard;
+    wchar_t data[12288]{};
+    GetPrivateProfileStringW(L"State", L"TrayLastUse", L"", data, ARRAYSIZE(data), SettingsFile().c_str());
+    std::wistringstream stream(data);
+    ULONGLONG key, time;
+    while (s_lastUse.size() < 256 && stream >> key >> time) s_lastUse[key] = time;
+}
+
+ULONGLONG TrayFingerprint(const TrayApp& app) {
+    ULONGLONG id = TrayHash(app.name);
+    if (!app.icon) return id;
+    const auto w = app.icon->GetWidth(), h = app.icon->GetHeight();
+    for (UINT y = 0; y < h; y += std::max(1u,h/10))
+        for (UINT x = 0; x < w; x += std::max(1u,w/10)) {
+            Gdiplus::Color color;
+            if (app.icon->GetPixel(x,y,&color) == Gdiplus::Ok) id = (id ^ color.GetValue()) * 1099511628211ULL;
+        }
+    return id;
+}
+}  // namespace
+
+void Tray_Flush() {
+    if (!s_seenDirty) return;
+    while (s_lastUse.size() > 256)
+        s_lastUse.erase(std::min_element(s_lastUse.begin(), s_lastUse.end(),
+            [](const auto& a, const auto& b) { return a.second < b.second; }));
+    std::wostringstream out;
+    for (const auto& row : s_lastUse) out << row.first << L' ' << row.second << L' ';
+    SettingsFileGuard guard;
+    EnsureUnicodeIni();
+    s_seenDirty = !WritePrivateProfileStringW(L"State", L"TrayLastUse", out.str().c_str(), SettingsFile().c_str());
+}
+
+void Tray_Used(const TrayApp& app) {
+    if (!g_settings.extra.foldDays) return;
+    for (const auto& row : Tray_Entries()) {
+        if (row.offline || row.key.empty() || !Tray_SameIcon(row.app,app)) continue;
+        auto& time = s_lastUse[TrayKey(row.key)];
+        if (row.app.folded || TrayTime() >= time + 60) {
+            time = TrayTime();
+            s_seenDirty = true;
+        }
+        break;
+    }
+}
+
+void Tray_Changed() {
+    std::map<std::wstring, ULONGLONG> next;
+    std::wstring alert;
+    for (const auto& row : Tray_Entries()) {
+        if (row.rule < 0 || row.offline || !g_settings.extra.rules[row.rule].notify) continue;
+        const auto& key = g_settings.extra.rules[row.rule].key;
+        const auto fingerprint = TrayFingerprint(row.app);
+        next[key] = fingerprint;
+        auto previous = s_states.find(key);
+        if (previous != s_states.end() && previous->second != fingerprint && alert.empty())
+            alert = row.app.label.empty() ? row.app.name : row.app.label;
+    }
+    s_states.swap(next);
+    if (!alert.empty() && (!s_lastAlert || GetTickCount64() - s_lastAlert >= 30000)) {
+        s_lastAlert = GetTickCount64();
+        ShowTrayBalloon(Tr(L"图标状态变化"), alert.c_str());
+    }
+    Tray_Flush();
+    Popup_TrayChanged();
+}
+
+std::vector<TrayEntry> Tray_Entries() {
+    LoadTrayTimes();
+    std::lock_guard<std::mutex> guard(s_lock);
+    const auto& order = g_settings.trayOrder;
+    const auto& hidden = g_settings.hiddenTrayIcons;
+    std::vector<TrayEntry> entries;
+    std::vector<bool> seenHidden(hidden.size()), seenOrder(order.size());
+    std::vector<size_t> ranks;
     for (const TrayApp& app : s_apps) {
         if (app.promoted) continue;
-        if (!g_settings.hiddenTrayIcons.empty()) {
-            const auto id = HideIdentity(app);
-            if (std::any_of(g_settings.hiddenTrayIcons.begin(), g_settings.hiddenTrayIcons.end(),
-                            [&](const std::wstring& key) { return id.Matches(key); })) continue;
+        const auto id = HideIdentity(app);
+        TrayEntry entry;
+        entry.app = app;
+        if (!id.stable.empty() || !id.instance.empty()) entry.key = id.stable + L'<' + id.instance;
+        for (size_t i = 0; i < hidden.size(); ++i) {
+            if (!id.Matches(hidden[i])) continue;
+            seenHidden[i] = entry.hidden = true;
+            entry.hiddenKey = hidden[i];
+            break;
         }
-        hidden.push_back(app);
+        size_t rank = order.size();
+        for (size_t i = 0; i < order.size(); ++i) {
+            if (order[i].empty() || !id.Matches(std::wstring_view(order[i]).substr(1))) continue;
+            seenOrder[i] = true;
+            rank = i;
+            entry.pinned = order[i][0] == L'+';
+            entry.orderKey = order[i];
+            break;
+        }
+        const auto& rules = g_settings.extra.rules;
+        for (int i = 0; i < static_cast<int>(rules.size()); ++i) {
+            if (!id.Matches(rules[i].key)) continue;
+            entry.rule = i;
+            entry.app.label = rules[i].label;
+            entry.app.group = rules[i].group;
+            break;
+        }
+        if (g_settings.extra.foldDays && !entry.key.empty() && !entry.pinned &&
+            (entry.rule < 0 || !rules[entry.rule].keep)) {
+            const ULONGLONG now = TrayTime();
+            auto& last = s_lastUse[TrayKey(entry.key)];
+            if (!last || last > now) { last = now; s_seenDirty = true; }
+            entry.app.folded = now - last >= static_cast<ULONGLONG>(g_settings.extra.foldDays) * 86400;
+        }
+        entries.push_back(std::move(entry));
+        ranks.push_back(rank);
     }
-    return hidden;
+    std::vector<size_t> indices;
+    for (size_t i = 0; i < entries.size(); ++i) indices.push_back(i);
+    std::stable_sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+        if (entries[a].pinned != entries[b].pinned) return entries[a].pinned;
+        if (entries[a].app.group != entries[b].app.group) return entries[a].app.group < entries[b].app.group;
+        return ranks[a] < ranks[b];
+    });
+    std::vector<TrayEntry> sorted;
+    for (size_t i : indices) sorted.push_back(std::move(entries[i]));
+    // 即便原程序已退出，仍可单独取消固定、恢复隐藏。名字只用于显示，不作为身份。
+    auto offline = [&](const std::wstring& key, bool pinned) {
+        TrayEntry entry;
+        entry.offline = true;
+        entry.hidden = !pinned;
+        entry.pinned = pinned;
+        if (pinned) entry.orderKey = key;
+        else entry.hiddenKey = key;
+        entry.key = pinned ? key.substr(1) : key;
+        if (pinned) {
+            const auto split = entry.key.find(L'<');
+            if (split == std::wstring::npos) return;
+            const HiddenIdentity id{entry.key.substr(0, split), entry.key.substr(split + 1)};
+            for (auto& row : sorted) {
+                if (!row.offline || !row.hidden || !id.Matches(row.hiddenKey)) continue;
+                row.pinned = true;
+                row.orderKey = key;
+                return;
+            }
+        }
+        const auto start = entry.key[0] == L'<' ? 1u : 0u;
+        entry.app.exe = entry.key.substr(start, entry.key.find(L'|', start) - start);
+        entry.app.name = FileName(entry.app.exe);
+        sorted.push_back(std::move(entry));
+    };
+    for (size_t i = 0; i < hidden.size(); ++i)
+        if (!seenHidden[i] && !hidden[i].empty()) offline(hidden[i], false);
+    for (size_t i = 0; i < order.size(); ++i)
+        if (!seenOrder[i] && order[i].size() > 1 && order[i][0] == L'+') offline(order[i], true);
+    return sorted;
+}
+
+std::vector<TrayApp> Tray_Hidden() {
+    std::vector<TrayApp> shown;
+    if (g_settings.trayOrder.empty() && g_settings.hiddenTrayIcons.empty() && g_settings.extra.rules.empty() &&
+        !g_settings.extra.foldDays) {
+        std::lock_guard<std::mutex> guard(s_lock);
+        if (!g_settings.trayPinnedOnly)
+            for (const auto& app : s_apps)
+                if (!app.promoted) shown.push_back(app);
+        return shown;
+    }
+    for (auto& entry : Tray_Entries())
+        if (!entry.offline && !entry.hidden && !entry.app.folded && (entry.pinned || !g_settings.trayPinnedOnly))
+            shown.push_back(std::move(entry.app));
+    return shown;
+}
+
+bool Tray_SaveRule(const TrayEntry& entry, TrayRule rule) {
+    if (entry.key.empty() || entry.offline) return false;
+    auto& rules = g_settings.extra.rules;
+    auto before = rules;
+    const auto live = Tray_Entries();
+    const auto it = std::find_if(live.begin(), live.end(), [&](const TrayEntry& e) {
+        return !e.offline && Tray_SameIcon(e.app, entry.app);
+    });
+    if (it == live.end() || it->key.empty()) return false;
+    rule.key = it->rule >= 0 ? rules[it->rule].key : it->key;
+    if (entry.key.front() == L'<' || it->key.front() == L'<') rule.key = it->key.substr(it->key.find(L'<'));
+    if (it->rule >= 0) rules.erase(rules.begin()+it->rule);
+    if (rule.keep || rule.notify || !rule.label.empty() || !rule.group.empty()) rules.push_back(std::move(rule));
+    if (SaveEnhancements(SettingsFile())) return true;
+    rules.swap(before);
+    return false;
+}
+
+bool Tray_SetPinned(const TrayEntry& item, bool pinned) {
+    if (item.key.empty() || (item.offline && pinned)) return false;
+    const size_t split = item.key.find(L'<');
+    if (split == std::wstring::npos) return false;
+    HiddenIdentity id{item.key.substr(0, split), item.key.substr(split + 1)};
+    if (pinned) {
+        std::lock_guard<std::mutex> guard(s_lock);
+        const auto live = std::find_if(s_apps.begin(), s_apps.end(), [&](const TrayApp& app) {
+            return Tray_SameIcon(item.app, app);
+        });
+        if (live == s_apps.end()) return false;
+        const auto current = HideIdentity(*live);
+        if (!current.Matches(item.key)) return false;
+        // 设置页打开后有其它账号加入时，旧快照中的注册记录已不能唯一定位。
+        if (id.stable != current.stable) id.stable.clear();
+    }
+    // 设置窗口打开后可能在迷你栏中拖过图标。按身份替换最新顺序中的记录，不能只删旧快照中的键。
+    auto order = g_settings.trayOrder;
+    order.erase(std::remove_if(order.begin(), order.end(), [&](const std::wstring& saved) {
+        return saved == item.orderKey || (saved.size() > 1 && id.Matches(std::wstring_view(saved).substr(1)));
+    }), order.end());
+    if (pinned) order.push_back(L"+" + id.stable + L'<' + id.instance);
+    return SaveTrayOrder(std::move(order));
+}
+
+bool Tray_Restore(const TrayEntry& item) {
+    auto hidden = g_settings.hiddenTrayIcons;
+    auto at = std::find(hidden.begin(), hidden.end(), item.hiddenKey);
+    if (at == hidden.end()) return false;
+    hidden.erase(at);
+    if (!SaveHiddenTrayIcons(std::move(hidden))) return false;
+    if (g_settings.extra.foldDays && !item.key.empty()) {
+        LoadTrayTimes();
+        s_lastUse[TrayKey(item.key)] = TrayTime();
+        s_seenDirty = true;
+        Tray_Flush();
+    }
+    return true;
+}
+
+bool Tray_Reorder(const TrayApp& from, const TrayApp& to) {
+    const auto entries = Tray_Entries();
+    const auto source = std::find_if(entries.begin(), entries.end(), [&](const TrayEntry& e) {
+        return !e.offline && !e.hidden && !e.app.folded && !e.key.empty() && Tray_SameIcon(e.app, from);
+    });
+    if (source == entries.end()) return false;
+    const auto target = std::find_if(entries.begin(), entries.end(), [&](const TrayEntry& e) {
+        return !e.offline && !e.hidden && !e.app.folded && !e.key.empty() && Tray_SameIcon(e.app, to);
+    });
+    if (target == entries.end() || target->pinned != source->pinned) return false;
+    if (source->app.group != target->app.group) {
+        TrayRule rule;
+        if (source->rule >= 0) rule = g_settings.extra.rules[source->rule];
+        rule.group = target->app.group;
+        return Tray_SaveRule(*source, std::move(rule));
+    }
+
+    // 只清理已失效的临时排序项。保留已保存的身份，不能因为另一个账号退出就把实例键改成共享的记录键。
+    auto order = g_settings.trayOrder;
+    order.erase(std::remove_if(order.begin(), order.end(), [&](const std::wstring& key) {
+        return key.compare(0, 2, L"-<") == 0 && std::none_of(entries.begin(), entries.end(), [&](const TrayEntry& e) {
+            return !e.offline && e.orderKey == key;
+        });
+    }), order.end());
+
+    // 仅交换同组可见图标占用的位置。隐藏、离线和另一组的条目留在原位。
+    std::vector<size_t> slots;
+    int src = -1, dst = -1;
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        const auto& e = *it;
+        if (e.hidden || e.offline || e.app.folded || e.key.empty() || e.pinned != source->pinned ||
+            e.app.group != source->app.group) continue;
+        const int i = static_cast<int>(slots.size());
+        if (it == source) src = i;
+        if (Tray_SameIcon(e.app, to)) dst = i;
+        if (e.orderKey.empty()) {
+            slots.push_back(order.size());
+            order.push_back(L"-" + e.key);
+        } else {
+            const auto at = std::find(order.begin(), order.end(), e.orderKey);
+            if (at == order.end()) return false;
+            slots.push_back(static_cast<size_t>(at - order.begin()));
+        }
+    }
+    if (src < 0 || dst < 0 || src == dst) return false;
+    const int step = src < dst ? 1 : -1;
+    for (int i = src; i != dst; i += step) std::swap(order[slots[i]], order[slots[i + step]]);
+    return SaveTrayOrder(std::move(order));
 }
 
 bool Tray_SameIcon(const TrayApp& first, const TrayApp& second) {
+    if (!first.iconId.hWnd && IsEqualGUID(first.iconId.guidItem, GUID{}) &&
+        first.trayRecord != second.trayRecord) return false;
     return first.promoted == second.promoted && first.exe == second.exe && first.ownerPid == second.ownerPid &&
            first.ownerStart == second.ownerStart &&
            first.iconId.cbSize == second.iconId.cbSize && SameIconId(first, second);
@@ -1436,7 +1796,10 @@ bool Tray_HideIcon(const TrayApp& app) {
     HiddenIdentity id;
     {
         std::lock_guard<std::mutex> guard(s_lock);
-        id = HideIdentity(app);
+        // 迷你栏显示的是弹出时的快照。双开应用退出一个后，不能把旧实例的操作套到还在的账号上。
+        auto live = std::find_if(s_apps.begin(), s_apps.end(), [&](const TrayApp& current) { return Tray_SameIcon(app, current); });
+        if (live == s_apps.end()) return false;
+        id = HideIdentity(*live);
     }
     if (id.stable.empty() && id.instance.empty()) return false;
     if (std::any_of(hidden.begin(), hidden.end(), [&](const std::wstring& key) { return id.Matches(key); })) return false;
@@ -1445,19 +1808,23 @@ bool Tray_HideIcon(const TrayApp& app) {
 }
 
 std::optional<TrayApp> Tray_UndoHide() {
-    auto hidden = g_settings.hiddenTrayIcons;
+    const auto& hidden = g_settings.hiddenTrayIcons;
     if (hidden.empty()) return std::nullopt;
-    TrayApp app;
+    TrayEntry item;
+    item.key = item.hiddenKey = hidden.back();
     {
         std::lock_guard<std::mutex> guard(s_lock);
-        auto found = std::find_if(s_apps.begin(), s_apps.end(), [&](const TrayApp& item) {
-            return !item.promoted && HideIdentity(item).Matches(hidden.back());
-        });
-        if (found != s_apps.end()) app = *found;
+        for (const auto& app : s_apps) {
+            if (app.promoted) continue;
+            const auto id = HideIdentity(app);
+            if (!id.Matches(item.hiddenKey)) continue;
+            item.app = app;
+            item.key = id.stable + L'<' + id.instance;
+            break;
+        }
     }
-    hidden.pop_back();
-    if (!SaveHiddenTrayIcons(std::move(hidden))) return std::nullopt;
-    return app;
+    if (!Tray_Restore(item)) return std::nullopt;
+    return item.app;
 }
 
 void Tray_Click(const TrayApp& app, bool right, TrayMenuAnchor anchor) { StartJob(new Job{app, right, false, anchor}); }

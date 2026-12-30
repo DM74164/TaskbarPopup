@@ -223,7 +223,7 @@ void CheckTrayCursor(Checks& checks) {
 
 void SetTrayFixture(std::vector<TrayApp> apps) {
     std::lock_guard<std::mutex> guard(s_lock);
-    s_apps = std::move(apps);
+    PublishTray(std::move(apps));
 }
 
 void CheckTrayHide(Checks& checks) {
@@ -299,6 +299,198 @@ void CheckTrayHide(Checks& checks) {
     Tray_UndoHide();
     SetTrayFixture({});
     CheckTrayDrag(checks);
+    fs::remove(SettingsFile());
+    fs::remove(SettingsDir());
+    fs::remove(data);
+}
+
+void CheckTrayManagement(Checks& checks) {
+    namespace fs = std::filesystem;
+    const auto data = fs::temp_directory_path() / (L"TaskbarPopup-manager-" + std::to_wstring(GetCurrentProcessId()) +
+                                                   L"-" + std::to_wstring(GetTickCount64()));
+    if (!fs::create_directory(data) || !SetEnvironmentVariableW(L"APPDATA", data.c_str())) {
+        checks.Expect(false, "isolate the tray manager fixture");
+        return;
+    }
+    TrayApp first;
+    first.exe = L"C:\\应用;Tools\\QQ.exe";
+    first.iconId = {sizeof(NOTIFYICONIDENTIFIER), kFirst, 3, {}};
+    first.ownerPid = 101;
+    first.ownerStart = 301;
+    first.trayRecord = L"123";
+    TrayApp second = first;
+    second.iconId.hWnd = kSecond;
+    second.ownerPid = 102;
+    second.ownerStart = 302;
+    TrayApp third;
+    third.exe = L"C:\\Test\\Music.exe";
+    third.iconId = {sizeof(NOTIFYICONIDENTIFIER), nullptr, 0, kGuid};
+    TrayApp promoted = third;
+    promoted.promoted = true;
+    SetTrayFixture({first});
+    SaveSettings();
+    const auto solo = Tray_Entries().at(0);
+    checks.Expect(Tray_SetPinned(solo, true) && Tray_SaveRule(solo, {L"", L"account A", L"work", false, false}) &&
+                      Tray_HideIcon(first), "configure account A while its registration is unique");
+    SetTrayFixture({first, second});
+    checks.Expect(Tray_Hidden().size() == 1 && Tray_SameIcon(Tray_Hidden().front(), second),
+                  "account A retains its own settings when account B opens");
+    SetTrayFixture({second});
+    const auto remaining = Tray_Entries().at(0);
+    checks.Expect(!remaining.offline && !remaining.hidden && !remaining.pinned && remaining.rule < 0,
+                  "account B cannot inherit A's hide, pin or rule when A closes");
+    Tray_Reset();
+    SetTrayFixture({second});
+    checks.Expect(Tray_Hidden().size() == 1 && !Tray_Entries().front().pinned && Tray_Entries().front().rule < 0,
+                  "Explorer restart cannot make a surviving shared icon inherit account A's settings");
+    SetTrayFixture({first, second});
+    checks.Expect(Tray_SetPinned(solo, true) && g_settings.trayOrder.size() == 1 &&
+                      g_settings.trayOrder.front().rfind(L"+<", 0) == 0,
+                  "a stale single-account snapshot cannot create a new shared pin");
+    SetTrayFixture({});
+    g_settings = Settings{};
+    SetTrayFixture({first, second, third, promoted});
+    SaveSettings();
+    const auto entries = Tray_Entries();
+    checks.Expect(entries.size() == 3 && entries[0].key != entries[1].key, "manage separate instances of the same app");
+    if (entries.size() != 3) return;
+    checks.Expect(Tray_Reorder(second, first) && Tray_SameIcon(Tray_Hidden().front(), second),
+                  "reorder two instances without affecting promoted icons");
+    checks.Expect(Tray_SetPinned(entries[2], true) && Tray_SameIcon(Tray_Hidden().front(), third),
+                  "pinned items lead the custom order");
+    checks.Expect(!Tray_Reorder(third, first), "dragging does not change pin status");
+    g_settings.trayPinnedOnly = true;
+    g_settings.trayColumns = 3;
+    g_settings.previewDelayMs = 650;
+    g_settings.groupWindows = false;
+    g_settings.rankByUsage = false;
+    SaveSettings();
+    g_settings = Settings{};
+    LoadSettings();
+    const auto pinned = Tray_Hidden();
+    checks.Expect(pinned.size() == 1 && Tray_SameIcon(pinned[0], third) && g_settings.trayColumns == 3 &&
+                  g_settings.previewDelayMs == 650 && !g_settings.groupWindows && !g_settings.rankByUsage,
+                  "pin filter and window preferences survive a restart");
+    g_settings.trayPinnedOnly = false;
+    auto shown = Tray_Hidden();
+    checks.Expect(shown.size() == 3 && Tray_SameIcon(shown[1], second), "custom order survives a restart");
+    checks.Expect(Tray_HideIcon(first) && Tray_HideIcon(second), "hide both instances");
+    for (const auto& e : Tray_Entries())
+        if (Tray_SameIcon(e.app, first)) checks.Expect(Tray_Restore(e), "restore an older hide out of order");
+    shown = Tray_Hidden();
+    checks.Expect(shown.size() == 2 && Tray_SameIcon(shown[1], first), "only the selected instance returns");
+    SetTrayFixture({});
+    const auto offline = Tray_Entries();
+    checks.Expect(offline.size() == 2, "offline hidden and pinned entries stay manageable");
+    for (const auto& e : offline)
+        checks.Expect(e.offline && (e.pinned ? Tray_SetPinned(e, false) : Tray_Restore(e)), "clear offline state");
+    SetTrayFixture({first, second, third});
+    checks.Expect(Tray_Hidden().size() == 3 && g_settings.hiddenTrayIcons.empty(), "all three return after restoring");
+    SetTrayFixture({second});
+    checks.Expect(!Tray_HideIcon(first) && !Tray_SetPinned(entries[0], true) && Tray_Hidden().size() == 1,
+                  "a stale snapshot cannot target the remaining account after the other process exits");
+    TrayApp fourth = third;
+    fourth.exe = L"C:\\Test\\Other.exe";
+    ++fourth.iconId.guidItem.Data1;
+    g_settings = Settings{};
+    SaveSettings();
+    SetTrayFixture({first, second, third, fourth});
+    const auto both = Tray_Entries();
+    checks.Expect(Tray_SetPinned(both.at(0), true), "pin account A only");
+    const auto accountKey = L"+" + both.at(0).key;
+    SetTrayFixture({second, third, fourth});
+    g_settings.trayPinnedOnly = true;
+    checks.Expect(Tray_Hidden().empty(), "control: B alone is not pinned");
+    g_settings.trayPinnedOnly = false;
+    SetTrayFixture({first, third, fourth});
+    checks.Expect(Tray_Reorder(fourth, third), "reorder two unrelated apps");
+    g_settings = Settings{};
+    LoadSettings();
+    checks.Expect(!g_settings.trayOrder.empty() && g_settings.trayOrder.front() == accountKey,
+                  "reordering preserves the saved instance key on disk");
+    SetTrayFixture({second, third, fourth});
+    g_settings.trayPinnedOnly = true;
+    checks.Expect(Tray_Hidden().empty(), "an unrelated reorder cannot transfer account A's pin to B");
+    SetTrayFixture({first, third, fourth});
+    checks.Expect(Tray_SetPinned(both.at(2), true) && Tray_Reorder(third, first),
+                  "reorder the instance pin within the pinned group");
+    SetTrayFixture({second, third, fourth});
+    shown = Tray_Hidden();
+    checks.Expect(shown.size() == 1 && Tray_SameIcon(shown.front(), third),
+                  "moving the pin itself also preserves its per-account scope");
+    g_settings = Settings{};
+    SaveSettings();
+    SetTrayFixture({third, fourth, first, second});
+    const auto all = Tray_Entries();
+    checks.Expect(Tray_SetPinned(all.at(0), true) && Tray_SetPinned(all.at(1), true), "pin two GUID apps");
+    checks.Expect(Tray_SameIcon(Tray_Hidden().front(), third), "order starts with Music");
+    SetTrayFixture({fourth, first, second});
+    checks.Expect(Tray_Reorder(second, first), "reorder two unpinned icons while Music is offline");
+    SetTrayFixture({third, fourth, first, second});
+    checks.Expect(Tray_SameIcon(Tray_Hidden().front(), third), "order still starts with Music after it returns");
+    TrayApp fifth = fourth;
+    ++fifth.iconId.guidItem.Data1;
+    SetTrayFixture({third, fourth, fifth, first, second});
+    const auto withFifth = Tray_Entries();
+    checks.Expect(Tray_SameIcon(withFifth.back().app, fifth) && Tray_SetPinned(withFifth.back(), true),
+                  "pin a third GUID icon");
+    SetTrayFixture({third, fifth, first, second});
+    checks.Expect(Tray_Reorder(fifth, third), "reorder pins around an offline middle icon");
+    g_settings = Settings{};
+    LoadSettings();
+    SetTrayFixture({third, fourth, fifth, first, second});
+    shown = Tray_Hidden();
+    checks.Expect(shown.size() == 5 && Tray_SameIcon(shown[0], fifth) && Tray_SameIcon(shown[1], fourth) &&
+                  Tray_SameIcon(shown[2], third) && Tray_SameIcon(shown[3], second) && Tray_SameIcon(shown[4], first),
+                  "the offline slot and the unpinned order both survive a reorder and restart");
+    g_settings = Settings{};
+    g_settings.extra.foldDays = 1;
+    SaveSettings();
+    SetTrayFixture({first, second, third, fourth});
+    const auto original = Tray_Entries();
+    checks.Expect(Tray_SaveRule(original.at(0), {L"", L"QQ 工作", L"聊天", true, true}) &&
+                  Tray_Reorder(second, first), "move the second account to the group without copying its label");
+    g_settings = Settings{};
+    LoadSettings();
+    const auto grouped = Tray_Hidden();
+    checks.Expect(grouped.size() == 4 && grouped[2].label == L"QQ 工作" && grouped[3].label.empty() &&
+                  grouped[2].group == L"聊天" && grouped[3].group == L"聊天", "group and account names round trip");
+    SetTrayFixture({second, third, fourth});
+    const auto single = Tray_Hidden();
+    checks.Expect(single.size() == 3 && single.back().label.empty() && single.back().group == L"聊天",
+                  "shared registration cannot transfer the first account's name");
+    SetTrayFixture({first, second, third, fourth});
+    checks.Expect(Tray_SetPinned(original.at(2), true), "pinning also prevents automatic folding");
+    for (const auto& entry : original) s_lastUse[TrayKey(entry.key)] = TrayTime() - 90000;
+    shown = Tray_Hidden();
+    checks.Expect(shown.size() == 2 && Tray_SameIcon(shown[0], third) && Tray_SameIcon(shown[1], first),
+                  "only pinned and never-fold icons survive inactivity");
+    Tray_Used(second);
+    Tray_Flush();
+    s_lastUse.clear();
+    s_seenLoaded = false;
+    shown = Tray_Hidden();
+    checks.Expect(shown.size() == 3 && Tray_SameIcon(shown.back(), second), "unfold survives a reload");
+    checks.Expect(Tray_HideIcon(fourth), "hide the inactive icon from settings");
+    const auto hiddenEntries = Tray_Entries();
+    const auto hidden = std::find_if(hiddenEntries.begin(), hiddenEntries.end(), [](const auto& row) { return row.hidden; });
+    checks.Expect(hidden != hiddenEntries.end() && Tray_Restore(*hidden) && Tray_Hidden().size() == 4,
+                  "explicitly restoring an inactive icon also unfolds it");
+    s_lastUse[TrayKey(original.at(3).key)] = TrayTime() - 90000;
+    checks.Expect(Tray_HideIcon(fourth) && Tray_UndoHide() && Tray_Hidden().size() == 4,
+                  "undo hide does not leave the restored icon folded");
+    Tray_Changed();
+    const auto baseline = s_states;
+    s_lastAlert = GetTickCount64();
+    first.name = L"QQ < 1";
+    SetTrayFixture({first, second, third, fourth});
+    Tray_Changed();
+    checks.Expect(baseline.size() == 1 && baseline != s_states, "only opted-in icons are monitored");
+    const auto epoch = s_epoch;
+    Tray_Reset();
+    checks.Expect(s_apps.empty() && s_states.empty() && s_epoch != epoch && !s_lastScan,
+                  "Explorer restart invalidates icons and discards old notification baselines");
+    SetTrayFixture({});
     fs::remove(SettingsFile());
     fs::remove(SettingsDir());
     fs::remove(data);

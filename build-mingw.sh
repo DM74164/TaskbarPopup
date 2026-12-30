@@ -27,10 +27,10 @@ if [ -n "${TP_VERSION:-}" ]; then
     if [ $# -ne 3 ]; then echo "TP_VERSION 应该形如 1.2.3：$TP_VERSION" >&2; exit 1; fi
     VERDEFS="-DTP_VERSION_MAJOR=$1 -DTP_VERSION_MINOR=$2 -DTP_VERSION_PATCH=$3"
 fi
-${CROSS_PREFIX}windres $VERDEFS src/app.rc -O coff -o build-app.res
+${CROSS_PREFIX}windres -c 65001 $VERDEFS src/app.rc -O coff -o build-app.res
 ${CROSS_PREFIX}g++ -std=c++17 -O2 -s -Wall -Wextra -Wno-missing-field-initializers \
     -DUNICODE -D_UNICODE -DNOMINMAX -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 $VERDEFS \
     src/*.cpp build-app.res -o TaskbarPopup.exe \
     -mwindows -municode -static -static-libgcc -static-libstdc++ \
-    -luser32 -lgdi32 -lgdiplus -lshell32 -lcomctl32 -ldwmapi -lshcore -ladvapi32 -lole32 -luuid -loleaut32 -ldxva2 -lwinhttp -liphlpapi -limm32 -lcomdlg32
+    -luser32 -lgdi32 -lgdiplus -lshell32 -lcomctl32 -ldwmapi -lshcore -ladvapi32 -lole32 -luuid -loleaut32 -ldxva2 -lwinhttp -liphlpapi -limm32 -lcomdlg32 -lpsapi
 rm -f build-app.res

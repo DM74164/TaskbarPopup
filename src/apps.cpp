@@ -7,6 +7,7 @@
 #include <mutex>
 #include <system_error>
 #include <thread>
+#include <array>
 
 namespace app {
 namespace {
@@ -21,6 +22,63 @@ std::vector<InstalledApp> s_apps;
 DWORD s_loadedAt = 0;  // 0 = 还没读过
 std::atomic<bool> s_loading{false};
 std::thread s_thread;
+unsigned s_generation = 0;
+bool s_withLocal = false, s_withEnglish = false;
+std::wstring s_lastQuery;
+std::vector<size_t> s_candidates;
+
+void AddShortcuts(std::vector<InstalledApp>& apps, bool recent, bool en) {
+    auto add = [&](std::wstring name, const std::wstring& target, const std::wstring& alt, bool local) {
+        InstalledApp item{name, target, ToLower(name) + L"\n" + ToLower(alt)};
+        item.local = local;
+        apps.push_back(std::move(item));
+    };
+    auto link = [&](const wchar_t* zh, const wchar_t* english, const wchar_t* uri) {
+        add(en ? english : zh, uri, en ? zh : english, false);
+    };
+    link(L"显示设置", L"Display settings", L"ms-settings:display");
+    link(L"声音设置", L"Sound settings", L"ms-settings:sound");
+    link(L"蓝牙设置", L"Bluetooth settings", L"ms-settings:bluetooth");
+    link(L"网络设置", L"Network settings", L"ms-settings:network");
+    link(L"系统更新", L"Windows Update", L"ms-settings:windowsupdate");
+    link(L"个性化", L"Personalization", L"ms-settings:personalization");
+    if (!recent) return;
+    auto folder = [&](REFKNOWNFOLDERID id) {
+        PWSTR raw = nullptr;
+        std::wstring path;
+        if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, nullptr, &raw)) && raw) path = raw;
+        CoTaskMemFree(raw);
+        return path;
+    };
+    auto place = [&](REFKNOWNFOLDERID id, const wchar_t* zh, const wchar_t* english) {
+        const auto path = folder(id);
+        if (!path.empty()) add(en ? english : zh, path, en ? zh : english, true);
+    };
+    place(FOLDERID_Desktop, L"桌面", L"Desktop");
+    place(FOLDERID_Documents, L"文档", L"Documents");
+    place(FOLDERID_Downloads, L"下载", L"Downloads");
+    place(FOLDERID_Pictures, L"图片", L"Pictures");
+    place(FOLDERID_Music, L"音乐", L"Music");
+    place(FOLDERID_Videos, L"视频", L"Videos");
+    auto path = folder(FOLDERID_Recent);
+    if (path.empty()) return;
+    std::vector<std::pair<ULONGLONG, std::wstring>> files;
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW((path + L"\\*.lnk").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        const auto time = data.ftLastWriteTime;
+        files.emplace_back((static_cast<ULONGLONG>(time.dwHighDateTime) << 32) | time.dwLowDateTime, data.cFileName);
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    std::sort(files.rbegin(), files.rend());
+    if (files.size() > 80) files.resize(80);
+    for (const auto& file : files) {
+        auto title = file.second.substr(0, file.second.size() - 4);
+        if (!title.empty()) add(title, path + L"\\" + file.second, L"", true);
+    }
+}
 
 std::wstring TakeName(IShellItem* item, SIGDN form) {
     PWSTR text = nullptr;
@@ -63,28 +121,47 @@ std::vector<InstalledApp> Enumerate() {
 
 }  // namespace
 
+void Apps_Invalidate() {
+    std::lock_guard<std::mutex> guard(s_lock);
+    ++s_generation;
+    s_loadedAt = 0;
+    s_lastQuery.clear();
+    s_apps.clear();
+}
+
 void Apps_Refresh(HWND notify) {
     if (s_loading) return;
+    const bool recent = g_settings.extra.recent, english = UiEnglish();
+    unsigned generation;
     {
         std::lock_guard<std::mutex> guard(s_lock);
-        if (s_loadedAt && GetTickCount() - s_loadedAt < kRefreshMs) return;
+        if (s_loadedAt && recent == s_withLocal && english == s_withEnglish &&
+            GetTickCount() - s_loadedAt < (recent ? 60000u : kRefreshMs)) return;
+        generation = s_generation;
     }
     if (s_thread.joinable()) s_thread.join();
     s_loading = true;
     try {
-        s_thread = std::thread([notify] {
+        s_thread = std::thread([notify, recent, english, generation] {
             HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
             double start = NowMs();
             std::vector<InstalledApp> apps = Enumerate();
+            AddShortcuts(apps, recent, english);
+            for (auto& a : apps) a.index = IndexText(ToLower(a.name));
             Log(L"读到 %d 个应用，用了 %.0f 毫秒", static_cast<int>(apps.size()), NowMs() - start);
             {
                 std::lock_guard<std::mutex> guard(s_lock);
-                s_apps = std::move(apps);
-                s_loadedAt = std::max<DWORD>(1, GetTickCount());
+                if (generation == s_generation) {
+                    s_apps = std::move(apps);
+                    s_withLocal = recent;
+                    s_withEnglish = english;
+                    s_lastQuery.clear();
+                    s_loadedAt = std::max<DWORD>(1, GetTickCount());
+                }
             }
-            PostMessageW(notify, WM_APP_APPS, 0, 0);
             if (SUCCEEDED(co)) CoUninitialize();
             s_loading = false;
+            if (notify) PostMessageW(notify, WM_APP_APPS, 0, 0);
         });
     } catch (const std::system_error&) {
         s_loading = false;
@@ -99,19 +176,40 @@ std::vector<InstalledApp> Apps_Match(const std::wstring& filter, size_t max) {
     };
     std::vector<InstalledApp> result;
     std::lock_guard<std::mutex> guard(s_lock);
+    if (filter.empty() || !max) return result;
     std::vector<Hit> hits;
-    for (const InstalledApp& a : s_apps) {
-        size_t pos = a.search.find(filter);
-        if (pos == std::wstring::npos) continue;
-        size_t nameEnd = a.search.find(L'\n');
-        // 名字开头 > 名字里某个词的开头 > 名字中间 > 只有程序 ID 里有
-        int score = pos == 0 ? 0 : pos > nameEnd ? 3 : a.search[pos - 1] == L' ' ? 1 : 2;
-        hits.push_back({score, &a});
+    // 延长输入时仅检查上次仍有可能匹配的候选。跨度限制会随长度增加，因此不能只留上次命中的条目。
+    if (s_lastQuery.empty() || filter.rfind(s_lastQuery, 0) != 0) {
+        s_candidates.resize(s_apps.size());
+        for (size_t i = 0; i < s_apps.size(); ++i) s_candidates[i] = i;
     }
+    s_lastQuery = filter;
+    auto possible = [&](const std::wstring& text) {
+        size_t at = 0;
+        for (wchar_t c : text) if (filter[at] == c && ++at == filter.size()) return true;
+        return false;
+    };
+    size_t kept = 0;
+    for (size_t i : s_candidates) {
+        if (i >= s_apps.size()) continue;
+        InstalledApp& a = s_apps[i];
+        if (a.local && !g_settings.extra.recent) continue;
+        if (a.index.initials.empty() && a.index.full.empty()) a.index = IndexText(ToLower(a.name));
+        int score = IndexedScore(a.search, a.index, filter);
+        // 只按原文搜应用 ID，防止一串 GUID 被模糊匹配。
+        if (!score && a.search.find(filter, a.name.size() + 1) != std::wstring::npos) score = 350;
+        if (score) hits.push_back({score + (a.local ? 0 : UsageBonus(a.launch)), &a});
+        if (score || filter.size() <= 3 || possible(a.search) || possible(a.index.initials) || possible(a.index.full))
+            s_candidates[kept++] = i;
+    }
+    s_candidates.resize(kept);
     std::stable_sort(hits.begin(), hits.end(), [](const Hit& x, const Hit& y) {
-        return x.score != y.score ? x.score < y.score : x.app->name.size() < y.app->name.size();
+        return x.score != y.score ? x.score > y.score : x.app->name.size() < y.app->name.size();
     });
-    for (size_t i = 0; i < hits.size() && i < max; ++i) result.push_back(*hits[i].app);
+    for (size_t i = 0; i < hits.size() && i < max; ++i) {
+        result.push_back(*hits[i].app);
+        result.back().score = hits[i].score;
+    }
     return result;
 }
 

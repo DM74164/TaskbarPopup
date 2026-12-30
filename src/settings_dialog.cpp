@@ -21,6 +21,7 @@ namespace {
 constexpr wchar_t kClassName[] = L"TaskbarPopupSettings";
 constexpr UINT_PTR kTimerLive = 2;  // 定时刷新玻璃后面的背景
 constexpr UINT_PTR kTimerSave = 3;  // 改了设置过一小会儿存下、生效（按住方向键调滑块时不用每下都存）
+constexpr UINT_PTR kTimerTrayList = 4;
 constexpr UINT kSaveDelayMs = 150;
 constexpr UINT WM_APP_SHOT = WM_APP + 40;   // 后台截好背景了
 constexpr UINT WM_APP_FRAME = WM_APP + 41;  // 淡入、开关滑块动画的下一帧
@@ -44,19 +45,21 @@ constexpr float kChipH = 28;
 
 // 分类：左边导航一项一页
 enum Page {
-    kPageTaskbar, kPageMini, kPageControls, kPageSize, kPageScreens, kPageLook, kPagePresets, kPageHotkeys, kPageStartup,
+    kPageTaskbar, kPageMini, kPageControls, kPageTray, kPageSize, kPageScreens, kPageLook, kPagePresets, kPageHotkeys, kPageStartup,
     kPageCount
 };
-const wchar_t* const kPageNames[kPageCount] = {L"任务栏", L"迷你任务栏", L"状态和控制", L"大小和位置", L"多屏幕",
+const wchar_t* const kPageNames[kPageCount] = {L"任务栏", L"迷你任务栏", L"状态和控制", L"托盘管理", L"大小和位置", L"多屏幕",
                                                L"外观",   L"方案和备份", L"快捷键",     L"启动和更新"};
 const std::vector<const wchar_t*> kSections[kPageCount] = {
-    {L"全屏与小窗口", L"应用名单"}, {}, {}, {L"大小", L"位置"}, {},
+    {L"全屏与小窗口", L"应用名单"}, {L"呼出与显示", L"窗口与搜索"}, {},
+    {L"全部图标", L"已固定", L"已隐藏", L"已折叠"}, {L"大小", L"位置"}, {},
     {L"界面", L"迷你任务栏"}, {}, {L"常用呼出", L"分栏呼出", L"窗口与屏幕"}, {}};
 
 // 开关
 enum Toggle { kAutoHide, kKeepFloats, kPinTopmost, kLongPress, kPinned, kAutoStart, kUpdates, kPerScreen,
              kAlwaysHide, kFlashAlert, kEdgePopup, kClockSeconds, kClockWeekday, kClockDate, kShowTitle,
-             kKeepOtherBars, kMarkScreens, kBrightAll, kVolumeCapsule, kBrightCapsule, kToggleCount };
+             kKeepOtherBars, kMarkScreens, kBrightAll, kVolumeCapsule, kBrightCapsule,
+             kGroupWindows, kRankByUsage, kTrayPinnedOnly, kToggleCount };
 struct ToggleText {
     const wchar_t* label;
     const wchar_t* sub;  // 可以为空
@@ -82,13 +85,17 @@ const ToggleText kToggleText[kToggleCount] = {
     {L"所有屏幕亮度一起调", nullptr},
     {L"音量调节使用胶囊样式", nullptr},
     {L"亮度调节使用胶囊样式", nullptr},
+    {L"合并同一应用的窗口", L"在堆叠图标上滚动可切换窗口"},
+    {L"优先显示最近和常用的应用", L"仅在本机记录使用顺序和次数，不保存搜索词"},
+    {L"只显示固定的托盘图标", L"未固定的图标仍可在下方管理"},
 };
 
 // 滑块
 // 快捷键的长按时长：kPopupHoldMs + HotkeyId
 enum SliderId {
     kLongPressMs, kRadius, kPopupHoldMs, kPinHoldMs, kMoveHoldMs, kNextHoldMs, kBottomHoldMs, kSideHoldMs,
-    kLeftHoldMs, kRightHoldMs, kSettingsHoldMs, kGlassAlpha, kIconSize, kIconGap, kRadiusLeft, kRadiusRight, kSliderCount
+    kLeftHoldMs, kRightHoldMs, kSettingsHoldMs, kGlassAlpha, kIconSize, kIconGap, kRadiusLeft, kRadiusRight,
+    kPreviewDelay, kTrayColumns, kSliderCount
 };
 static_assert(kPopupHoldMs + kHotkeyCount == kGlassAlpha, "每个快捷键一个长按时长");
 struct SliderSpec {
@@ -112,6 +119,8 @@ const SliderSpec kSliderSpec[kSliderCount] = {
     {L"图标间距", 0, kMaxIconGap, 1},
     {L"左侧圆角", 0, kMaxPopupRadius, 2},
     {L"右侧圆角", 0, kMaxPopupRadius, 2},
+    {L"悬停预览延迟", 0, 1500, 50},
+    {L"每行图标上限", 0, 16, 1},
 };
 
 // 几选一（分段按钮）
@@ -157,7 +166,8 @@ const wchar_t* const kHotkeyModes[2] = {L"单按", L"长按"};  // 快捷键的 
 // 能点的东西
 enum Kind {
     kNoItem, kToggleRow, kSliderRow, kSegment, kHotkeyRow, kHotkeyClear, kHotkeyMode, kCheckNow, kChip, kAddChip, kClose,
-    kNav, kSection, kSwatch, kPreset, kAddPreset, kFile, kToggleChip, kScreenChip, kEditMini, kAppPage
+    kNav, kSection, kSwatch, kPreset, kAddPreset, kFile, kToggleChip, kScreenChip, kEditMini, kAppPage,
+    kTrayPin, kTrayToggle, kRefreshTray, kClearUsage, kTrayEdit, kEnhancements
 };
 struct Item {
     Kind kind = kNoItem;
@@ -341,11 +351,23 @@ std::unique_ptr<FontFamily> s_fontFamily;
 
 float Px(float dip) { return dip * s_scale; }
 float ColW() { return Px(UiEnglish() ? kColWEnglish : kColW); }
+bool Liquid() { return s_glass.Style() == kGlassLiquid; }
 // 强调色跟随系统，或者用自己选的；强调色上的字按它的深浅用黑字或白字
 const Palette& Colors() {
     static Palette pal;
     bool light = s_glass.Light();
     pal = light ? kLight : kDark;
+    if (Liquid() && light) {
+        pal.text = Color(246, 17, 20, 29);
+        pal.subtle = Color(195, 22, 27, 38);
+        pal.card = Color(68, 255, 255, 255);
+        pal.cardRim = Color(205, 255, 255, 255);
+        pal.separator = Color(26, 25, 35, 58);
+        pal.trackOff = Color(44, 25, 35, 58);
+        pal.button = Color(94, 255, 255, 255);
+        pal.buttonHot = Color(166, 255, 255, 255);
+        pal.hover = Color(50, 255, 255, 255);
+    }
     COLORREF accent = s_v.accent;
     if (!s_v.seg[kSegAccent]) {
         Color system = SystemAccent(light);
@@ -364,6 +386,7 @@ bool SliderEnabled(int which) {
 }
 
 std::wstring SliderText(int which) {
+    if (which == kTrayColumns) return s_v.slider[which] ? std::to_wstring(s_v.slider[which]) : Tr(L"自动");
     wchar_t text[32];
     if (which == kGlassAlpha || which == kIconSize) swprintf(text, 32, L"%d%%", s_v.slider[which]);
     else if (which == kRadius || which == kRadiusLeft || which == kRadiusRight || which == kIconGap)
@@ -529,6 +552,8 @@ struct ChipFlow {
 
 constexpr int kAppsPerPage = 6;
 int s_appListPage = 0;
+int s_trayListPage = 0;
+std::vector<TrayEntry> s_trayEntries;
 
 int AppPageCount(size_t count) { return std::max(1, (static_cast<int>(count) + kAppsPerPage - 1) / kAppsPerPage); }
 
@@ -540,6 +565,76 @@ float AppPager(float x, float y, float w, int page, int pages) {
     s_texts.push_back({std::to_wstring(page + 1) + L" / " + std::to_wstring(pages), RectF(prev + bw, y, labelW, bh), 6});
     if (page + 1 < pages) s_items.push_back({kAppPage, 1, RectF(next, y, bw, bh)});
     return y + bh + Px(8);
+}
+
+bool InTraySection(const TrayEntry& entry) {
+    const int section = s_section[kPageTray];
+    if (section == 3) return entry.app.folded && !entry.hidden;
+    return section == 0 || (section == 1 ? entry.pinned : entry.hidden);
+}
+
+bool ShowTrayPin(const TrayEntry& entry) {
+    return (!entry.offline && !entry.hidden) || (entry.hidden && entry.pinned);
+}
+
+// 固定会立即改变行序，后台刷新也可能增删图标。焦点跟随同一个图标和操作，目标离开当前页签时退回页签。
+void RefreshTrayEntries() {
+    auto entries = Tray_Entries();
+    if (s_focus.kind == kTrayPin || s_focus.kind == kTrayToggle || s_focus.kind == kTrayEdit) {
+        const Item previous = s_focus;
+        s_focus = {kSection, s_section[kPageTray], {}};
+        if (previous.index >= 0 && previous.index < static_cast<int>(s_trayEntries.size())) {
+            const auto& old = s_trayEntries[previous.index];
+            int row = 0;
+            for (int i = 0; i < static_cast<int>(entries.size()); ++i) {
+                const auto& entry = entries[i];
+                if (!InTraySection(entry)) continue;
+                if (entry.offline == old.offline &&
+                    (old.offline ? entry.key == old.key : Tray_SameIcon(entry.app, old.app))) {
+                    if (entry.key.empty() || (previous.kind == kTrayPin && !ShowTrayPin(entry))) break;
+                    if (old.offline && previous.kind == kTrayToggle && old.hidden != entry.hidden) break;
+                    s_focus = {previous.kind, i, {}};
+                    s_trayListPage = row / kAppsPerPage;
+                    break;
+                }
+                ++row;
+            }
+        }
+    }
+    s_trayEntries = std::move(entries);
+}
+
+float TrayListRow(float x, float y, float w) {
+    const int section = s_section[kPageTray];
+    std::vector<int> visible;
+    for (int i = 0; i < static_cast<int>(s_trayEntries.size()); ++i)
+        if (InTraySection(s_trayEntries[i])) visible.push_back(i);
+    const int pages = AppPageCount(visible.size());
+    s_trayListPage = std::clamp(s_trayListPage, 0, pages - 1);
+    const int first = s_trayListPage * kAppsPerPage;
+    const float right = x + w - Px(kRowPad), left = x + Px(kRowPad);
+    float top = y + Px(6);
+    if (visible.empty()) {
+        const wchar_t* empty = section == 1 ? L"在“全部图标”中固定常用图标" :
+                               section == 3 ? L"没有自动折叠的图标" :
+                               section == 2 ? L"没有需要恢复的图标" : L"暂无隐藏托盘图标，可稍后刷新";
+        s_texts.push_back({Tr(empty), RectF(left, top, w - Px(28), Px(38)), 3});
+        top += Px(38);
+    }
+    for (int row = first; row < std::min(first + kAppsPerPage, static_cast<int>(visible.size())); ++row) {
+        const int i = visible[row];
+        const TrayEntry& entry = s_trayEntries[i];
+        if (!entry.offline)
+            s_items.push_back({kTrayEdit, i, RectF(right - Px(196), top + Px(3), Px(32), Px(26))});
+        if (ShowTrayPin(entry))
+            s_items.push_back({kTrayPin, i, RectF(right - Px(158), top + Px(3), Px(76), Px(26))});
+        s_items.push_back({kTrayToggle, i, RectF(right - Px(76), top + Px(3), Px(76), Px(26))});
+        top += Px(33);
+    }
+    top += Px(6);
+    s_items.push_back({kRefreshTray, 0, RectF(left, top, Px(76), Px(28))});
+    AppPager(x, top, w, s_trayListPage, pages);
+    return top + Px(40) - y;
 }
 
 // 名单：每个程序一个小胶囊（点一下去掉），最后是“添加程序”
@@ -660,7 +755,7 @@ float SectionTabs(int page, float x, float y) {
         s_items.push_back({kSection, i, RectF(cx, y, w, h)});
         cx += w + Px(4);
     }
-    s_rowLines.insert(s_rowLines.end(), {x, x + ColW(), y + h});
+    if (s_v.seg[kSegStyle] == kGlassWin11) s_rowLines.insert(s_rowLines.end(), {x, x + ColW(), y + h});
     return y + h + Px(12);
 }
 
@@ -681,6 +776,18 @@ float BuildPage(int page, float x, float y) {
             return AddGroup(x, y, L"小窗口", floats);
         }
         case kPageMini: {
+            if (section == 1) {
+                y = AddGroup(x, y, L"窗口", {[](float x, float y, float w) { return ToggleRow(kGroupWindows, x, y, w); },
+                                              [](float x, float y, float w) { return SliderRow(kPreviewDelay, x, y, w); }});
+                return AddGroup(x, y, L"搜索", {[](float x, float y, float w) { return ToggleRow(kRankByUsage, x, y, w); },
+                                                [](float x, float y, float w) {
+                                                    s_items.push_back({kClearUsage, 0, RectF(x + Px(kRowPad), y + Px(10), Px(152), Px(28))});
+                                                    s_items.push_back({kEnhancements, 0, RectF(x+w-Px(kRowPad+130), y+Px(10), Px(130), Px(28))});
+                                                    s_texts.push_back({Tr(L"在迷你栏输入 wx 找微信，输入 vsc 找 Visual Studio Code"),
+                                                                       RectF(x + Px(kRowPad), y + Px(56), w - Px(2 * kRowPad), Px(36)), 1});
+                                                    return Px(48);
+                                                }});
+            }
             // 长按 Win 关着时收起长按时长
             std::vector<RowFn> popup = {[](float x, float y, float w) { return ToggleRow(kLongPress, x, y, w); }};
             if (s_v.on[kLongPress]) popup.push_back([](float x, float y, float w) { return SliderRow(kLongPressMs, x, y, w); });
@@ -688,6 +795,10 @@ float BuildPage(int page, float x, float y) {
             y = AddGroup(x, y, L"弹出", popup);
             return AddGroup(x, y, L"显示", {[](float x, float y, float w) { return ToggleRow(kPinned, x, y, w); }});
         }
+        case kPageTray:
+            y = AddGroup(x, y, nullptr, {[](float x, float y, float w) { return ToggleRow(kTrayPinnedOnly, x, y, w); },
+                                         [](float x, float y, float w) { return SliderRow(kTrayColumns, x, y, w); }});
+            return AddGroup(x, y, L"系统隐藏托盘 · 在迷你栏中长按拖动排序", {TrayListRow});
         case kPageControls: {
             y = AddGroup(x, y, L"系统控制",
                          {[](float x, float y, float w) { return SegRow(kSegSide, x, y, w); },
@@ -771,7 +882,7 @@ void BuildLayout() {
     float navW = Px(kNavW);  // 导航按最长的名字放宽
     for (const wchar_t* name : kPageNames) navW = std::max(navW, MeasureWidth(Tr(name), Px(13.5f)) + Px(36));
     float panelW = Px(kPad) * 2 + navW + Px(kNavGap) + ColW();
-    s_radius = Px(s_v.seg[kSegStyle] == kGlassWin11 ? 8.0f : 22.0f);
+    s_radius = Px(s_v.seg[kSegStyle] == kGlassWin11 ? 8.0f : 26.0f);
     float navX = margin + Px(kPad), contentX = navX + navW + Px(kNavGap);
     float top = margin + Px(kHeaderH);
 
@@ -840,6 +951,8 @@ const Item* FindItem(const Item& key) {
 }
 
 bool Enabled(const Item& it) {
+    if (it.kind == kTrayPin || it.kind == kTrayToggle || it.kind == kTrayEdit)
+        return it.index >= 0 && it.index < static_cast<int>(s_trayEntries.size()) && !s_trayEntries[it.index].key.empty();
     if (it.kind == kSliderRow) return SliderEnabled(it.index);
     if (it.kind == kHotkeyRow) return HotkeyEnabled(it.index);
     // 小叉：设了快捷键、没在录的时候才有
@@ -884,6 +997,10 @@ void DrawCard(Graphics& g, const RectF& r, float radius, const Color& fill, cons
     PointF top(0, r.Y - 1), bottom(0, r.Y + r.Height + 1);
     LinearGradientBrush brush(top, bottom, fill, Color(fill.GetA() / 2, fill.GetR(), fill.GetG(), fill.GetB()));
     g.FillPath(&brush, &path);
+    if (Liquid()) {
+        DrawLiquidRim(g, path, r, s_scale, s_glass.Light(), rim);
+        return;
+    }
     LinearGradientBrush rimBrush(top, bottom, rim, Color(rim.GetA() / 4, rim.GetR(), rim.GetG(), rim.GetB()));
     Pen pen(&rimBrush, std::max(1.0f, Px(1)));
     g.DrawPath(&pen, &path);
@@ -930,20 +1047,37 @@ void DrawToggleRow(Graphics& g, const Item& it) {
         DrawText(g, Tr(t.label), Px(13.5f), FontStyleRegular, RectF(r.X + Px(kRowPad), r.Y, textW, r.Height), pal.text);
     }
 
-    // 开关：和 Win11 一样，开着是强调色的槽、白色圆点在右边
+    // 开关沿用系统强调色，液态玻璃的滑块留一圈透光边。
     float k = s_knob[it.index];
-    float tw = Px(40), th = Px(20);
+    const bool liquid = Liquid();
+    float tw = Px(40), th = Px(liquid ? 23.0f : 20.0f);
     RectF track(r.X + r.Width - Px(kRowPad) - tw, r.Y + (r.Height - th) / 2, tw, th);
     Color fill = Mix(pal.trackOff, pal.accent, k);
     FillRound(g, track, th / 2, fill);
-    if (k < 0.99f) StrokeRound(g, track, th / 2, Mix(pal.subtle, Color(0, 0, 0, 0), k), std::max(1.0f, Px(1)));
-    float d = Px(14) + (s_hover == it ? Px(1) : 0);
+    if (liquid) {
+        StrokeRound(g, track, th / 2, Color(48, 255, 255, 255), std::max(1.0f, Px(0.8f)));
+    } else if (k < 0.99f) {
+        StrokeRound(g, track, th / 2, Mix(pal.subtle, Color(0, 0, 0, 0), k), std::max(1.0f, Px(1)));
+    }
+    float d = Px(liquid ? 19.0f : 14.0f) + (s_hover == it ? Px(1) : 0);
     float cx = track.X + th / 2 + (tw - th) * k, cy = track.Y + th / 2;
     SolidBrush shadow(Color(50, 0, 0, 0));
     g.FillEllipse(&shadow, cx - d / 2, cy - d / 2 + Px(1), d, d);
-    SolidBrush knob(k > 0.5f ? pal.onAccent : pal.knob);
-    if (!s_glass.Light()) knob.SetColor(Mix(Color(255, 255, 255, 255), pal.onAccent, k));
+    // 极浅的自定义强调色上仍用深色滑块。
+    const bool brightTrack = ColorLuma(RGB(pal.accent.GetR(), pal.accent.GetG(), pal.accent.GetB())) > 215;
+    SolidBrush knob(pal.knob);
+    if (liquid) {
+        if (brightTrack) knob.SetColor(Mix(pal.knob, pal.onAccent, k));
+    } else if (s_glass.Light()) {
+        if (k > 0.5f) knob.SetColor(pal.onAccent);
+    } else {
+        knob.SetColor(Mix(pal.knob, pal.onAccent, k));
+    }
     g.FillEllipse(&knob, cx - d / 2, cy - d / 2, d, d);
+    if (liquid) {
+        Pen rim(Color(40, 16, 25, 50), std::max(1.0f, Px(0.7f)));
+        g.DrawEllipse(&rim, cx - d / 2, cy - d / 2, d, d);
+    }
 }
 
 void DrawSliderRow(Graphics& g, const Item& it) {
@@ -956,14 +1090,19 @@ void DrawSliderRow(Graphics& g, const Item& it) {
     DrawText(g, SliderText(it.index), Px(12.5f), FontStyleRegular, sg.label, enabled ? pal.subtle : pal.separator,
              StringAlignmentFar);
 
-    float h = Px(4);
+    float h = Px(Liquid() ? 5.0f : 4.0f);
     RectF track(sg.x0, sg.cy - h / 2, sg.x1 - sg.x0, h);
     FillRound(g, track, h / 2, pal.trackOff);
     float t = static_cast<float>(s_v.slider[it.index] - spec.minValue) / (spec.maxValue - spec.minValue);
     float x = sg.x0 + (sg.x1 - sg.x0) * t;
     const Color& fill = enabled ? pal.accent : pal.subtle;
     if (x > sg.x0 + 0.5f) FillRound(g, RectF(sg.x0, track.Y, x - sg.x0, h), h / 2, fill);
-    // 滑块：外圈一个圆片，中间一个强调色的点，鼠标放上去时点变大
+    const bool hot = (s_hover == it || s_drag == it.index) && enabled;
+    if (Liquid()) {
+        DrawLiquidThumb(g, x, sg.cy, s_scale, hot);
+        return;
+    }
+    // Win11 滑块：外圈一个圆片，中间一个强调色的点，鼠标放上去时点变大
     float R = Px(9);
     SolidBrush shadow(Color(40, 0, 0, 0));
     g.FillEllipse(&shadow, x - R, sg.cy - R + Px(1), 2 * R, 2 * R);
@@ -971,7 +1110,7 @@ void DrawSliderRow(Graphics& g, const Item& it) {
     g.FillEllipse(&thumb, x - R, sg.cy - R, 2 * R, 2 * R);
     Pen rim(s_glass.Light() ? Color(50, 0, 0, 0) : Color(80, 255, 255, 255), std::max(1.0f, Px(1)));
     g.DrawEllipse(&rim, x - R, sg.cy - R, 2 * R, 2 * R);
-    float core = (s_hover == it || s_drag == it.index) && enabled ? Px(6) : Px(4.5f);
+    float core = hot ? Px(6) : Px(4.5f);
     SolidBrush dot(fill);
     g.FillEllipse(&dot, x - core, sg.cy - core, 2 * core, 2 * core);
 }
@@ -1128,18 +1267,24 @@ void DrawSwatch(Graphics& g, const Item& it) {
     StrokeRound(g, r, r.Height / 2, Color(80, pal.text.GetR(), pal.text.GetG(), pal.text.GetB()), std::max(1.0f, Px(1)));
 }
 
-// 左边导航的一项：选中的是一片浅色胶囊，左边一条强调色的短竖线（和 Win11 的设置一样）
+// 液态玻璃用带强调色的浮起胶囊，Win11 沿用左侧短竖线。
 void DrawNav(Graphics& g, const Item& it) {
     const Palette& pal = Colors();
     const RectF& r = it.rect;
     bool selected = it.index == s_page;
     if (selected) {
-        DrawCard(g, r, Px(8), pal.buttonHot, pal.cardRim);
-        FillRound(g, RectF(r.X + Px(5), r.Y + (r.Height - Px(16)) / 2, Px(3), Px(16)), Px(1.5f), pal.accent);
+        if (Liquid()) {
+            Color tint = Mix(pal.buttonHot, pal.accent, s_glass.Light() ? 0.16f : 0.12f);
+            DrawCard(g, r, r.Height / 2, tint, pal.cardRim);
+        } else {
+            DrawCard(g, r, Px(8), pal.buttonHot, pal.cardRim);
+            FillRound(g, RectF(r.X + Px(5), r.Y + (r.Height - Px(16)) / 2, Px(3), Px(16)), Px(1.5f), pal.accent);
+        }
     } else if (s_hover == it || s_press == it) {
-        FillRound(g, r, Px(8), pal.hover);
+        FillRound(g, r, Liquid() ? r.Height / 2 : Px(8), pal.hover);
     }
-    DrawText(g, Tr(kPageNames[it.index]), Px(13.5f), FontStyleRegular, RectF(r.X + Px(16), r.Y, r.Width - Px(20), r.Height),
+    DrawText(g, Tr(kPageNames[it.index]), Px(13.5f), selected && Liquid() ? FontStyleBold : FontStyleRegular,
+             RectF(r.X + Px(16), r.Y, r.Width - Px(20), r.Height),
              selected ? pal.text : pal.subtle);
 }
 
@@ -1147,10 +1292,12 @@ void DrawSection(Graphics& g, const Item& it) {
     const Palette& pal = Colors();
     const RectF& r = it.rect;
     const bool selected = it.index == s_section[s_page];
-    if (s_hover == it || s_press == it) FillRound(g, r, Px(7), pal.hover);
+    if (selected && Liquid()) DrawCard(g, r, r.Height / 2, pal.buttonHot, pal.cardRim);
+    else if (s_hover == it || s_press == it) FillRound(g, r, Liquid() ? r.Height / 2 : Px(7), pal.hover);
     DrawText(g, Tr(kSections[s_page][it.index]), Px(13.5f), selected ? FontStyleBold : FontStyleRegular, r,
              selected ? pal.text : pal.subtle, StringAlignmentCenter);
-    if (selected) FillRound(g, RectF(r.X + Px(9), r.GetBottom() - Px(2), r.Width - Px(18), Px(3)), Px(1.5f), pal.accent);
+    if (selected && !Liquid())
+        FillRound(g, RectF(r.X + Px(9), r.GetBottom() - Px(2), r.Width - Px(18), Px(3)), Px(1.5f), pal.accent);
 }
 
 void DrawButton(Graphics& g, const Item& it) {
@@ -1158,7 +1305,8 @@ void DrawButton(Graphics& g, const Item& it) {
     const RectF& r = it.rect;
     bool hot = s_hover == it || s_press == it;
     if (it.kind == kClose) {
-        if (hot) FillRound(g, r, Px(8), Color(230, 196, 43, 28));
+        if (hot) FillRound(g, r, Liquid() ? r.Height / 2 : Px(8), Color(230, 196, 43, 28));
+        else if (Liquid()) DrawCard(g, r, r.Height / 2, pal.button, pal.cardRim);
         float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2, a = Px(5);
         Pen pen(hot ? Color(255, 255, 255, 255) : pal.text, Px(1.4f));
         pen.SetStartCap(LineCapRound);
@@ -1175,12 +1323,40 @@ void DrawButton(Graphics& g, const Item& it) {
     DrawCard(g, r, r.Height / 2, hot ? pal.buttonHot : pal.button, pal.cardRim);
     const wchar_t* label = it.kind == kEditMini ? L"编辑" : it.index ? L"导出…" : L"导入…";
     if (it.kind == kAppPage) label = it.index < 0 ? L"上一页" : L"下一页";
-    DrawText(g, Tr(label), Px(12.5f), FontStyleRegular, r, pal.text, StringAlignmentCenter);
+    if (it.kind == kClearUsage) label = L"清除应用使用记录";
+    if (it.kind == kRefreshTray) label = L"刷新";
+    if (it.kind == kTrayEdit) label = L"…";
+    if (it.kind == kEnhancements) label = L"增强选项";
+    if (it.kind == kTrayPin || it.kind == kTrayToggle) {
+        const auto& entry = s_trayEntries[it.index];
+        if (it.kind == kTrayPin) label = entry.pinned ? L"取消固定" : L"固定";
+        else {
+            label = entry.hidden || entry.app.folded ? L"恢复" : entry.offline ? L"取消固定" : L"隐藏";
+            const float left = r.GetRight() - ColW() + Px(2 * kRowPad);
+            std::wstring name = entry.app.name;
+            if (!entry.app.label.empty()) name = entry.app.label;
+            else if (entry.app.ordinal) name += L" (" + std::to_wstring(entry.app.ordinal) + L")";
+            if (!entry.app.group.empty()) name = entry.app.group + L" · " + name;
+            if (entry.app.folded) name = std::wstring(Tr(L"已折叠")) + L" · " + name;
+            if (entry.offline) name = std::wstring(Tr(L"未运行")) + L" · " + name;
+            RectF iconBox(left, r.Y + Px(3), Px(20), Px(20));
+            const auto& icon = entry.app.iconLarge ? entry.app.iconLarge : entry.app.icon;
+            if (icon) g.DrawImage(icon.get(), iconBox);
+            else {
+                FillRound(g, iconBox, Px(6), pal.button);
+                DrawText(g, entry.app.name.substr(0, 1), Px(11), FontStyleBold, iconBox, pal.subtle, StringAlignmentCenter);
+            }
+            const float right = r.X - Px(!entry.offline ? 128.0f : FindItem({kTrayPin, it.index, {}}) ? 90.0f : 8.0f);
+            DrawText(g, name, Px(12.5f), FontStyleRegular, RectF(left + Px(28), r.Y, right - left - Px(28), r.Height),
+                     entry.hidden || entry.offline ? pal.subtle : entry.pinned ? pal.accent : pal.text);
+        }
+    }
+    DrawText(g, Tr(label), Px(12.5f), FontStyleRegular, r, Enabled(it) ? pal.text : pal.subtle, StringAlignmentCenter);
 }
 
 void DrawContent(Graphics& g) {
     const Palette& pal = Colors();
-    for (const RectF& card : s_cards) DrawCard(g, card, Px(14), pal.card, pal.cardRim);
+    for (const RectF& card : s_cards) DrawCard(g, card, Px(Liquid() ? 17.0f : 14.0f), pal.card, pal.cardRim);
     Pen line(pal.separator, 1.0f);
     for (size_t i = 0; i + 2 < s_rowLines.size(); i += 3)
         g.DrawLine(&line, s_rowLines[i], s_rowLines[i + 2], s_rowLines[i + 1], s_rowLines[i + 2]);
@@ -1328,7 +1504,7 @@ void Render(bool content = true) {
 // 不支持的系统上截到的会是自己，一叠加就越来越花，这时只用打开窗口那一刻截的背景
 
 constexpr double kExcludeSettleMs = 50;  // 打开排除以后等这么久再截
-constexpr int kStillTicks = 30;          // 连续这么多次没变就算安静了
+constexpr int kStillTicks = 12;          // 静止时取样间隔逐步变长
 
 int s_excludeWorks = 0;     // 0 = 还不知道，1 = 管用，-1 = 不管用
 bool s_excluded = false;    // 现在截图时排除着本窗口
@@ -1490,16 +1666,8 @@ void OnShot() {
         LiveTick();
         return;
     }
-    UINT next;
-    if (s_still == 0) {
-        next = 10;
-    } else if (s_still < kStillTicks) {
-        next = 30;
-    } else {
-        SetExclude(false);
-        next = GetForegroundWindow() == s_hwnd ? 250 : 400;
-    }
-    SetTimer(s_hwnd, kTimerLive, next, nullptr);
+    if (s_still >= (SavingPower() ? 3 : kStillTicks)) SetExclude(false);
+    SetTimer(s_hwnd, kTimerLive, CaptureInterval(s_still, GetForegroundWindow() == s_hwnd), nullptr);
 }
 
 // 拖动中：按新位置去背景里取色（后台截不过来时边上先用截图边缘的颜色顶着）；
@@ -1526,12 +1694,13 @@ void EndMove() {
 
 // 材质、颜色选项变了（或者系统换了深浅色）：换玻璃，各种材质模糊得不一样，要重新截
 void ApplyLook() {
+    s_glass.SetSettingsSurface(true);
     s_glass.SetLight(ThemeIsLight(s_v.seg[kSegTheme], false));
     if (s_v.seg[kSegStyle] != s_glass.Style()) {
         s_glass.SetStyle(s_v.seg[kSegStyle]);
         if (s_hwnd && IsWindowVisible(s_hwnd)) CaptureBehind();  // 还没显示时打开窗口那里会截
     }
-    s_baseValid = false;
+    s_baseValid = s_contentValid = false;
 }
 
 // 布局变了（名单增删、换了显示器）：上边缘不动，大小跟着变，背景重新截
@@ -1651,6 +1820,13 @@ void EndCapture();
 bool PreviewsPopup(int which);
 void PreviewPopup(bool hold);
 
+void LoadTrayPage() {
+    RefreshTrayEntries();
+    if (!s_hwnd) return;
+    Tray_Refresh();
+    SetTimer(s_hwnd, kTimerTrayList, 200, nullptr);
+}
+
 // 离开一页先结束该页的输入，键盘焦点跟到对应的导航或子页标签。
 void SetPage(int page, std::optional<int> section = std::nullopt) {
     page = (page % kPageCount + kPageCount) % kPageCount;
@@ -1661,10 +1837,18 @@ void SetPage(int page, std::optional<int> section = std::nullopt) {
     if (PreviewsPopup(s_drag)) PreviewPopup(false);  // 拖着滑块换页：预览过一会儿照常收起
     s_page = page;
     s_section[page] = next;
+    s_focus = section ? Item{kSection, next, {}} : Item{kNav, page, {}};
+    if (page == kPageTray) {
+        s_trayListPage = 0;
+        LoadTrayPage();
+    }
+    else {
+        if (s_hwnd) KillTimer(s_hwnd, kTimerTrayList);
+        s_trayEntries.clear();
+    }
     s_hover = s_press = {};
     s_drag = -1;
     if (s_hwnd && GetCapture() == s_hwnd) ReleaseCapture();
-    s_focus = section ? Item{kSection, next, {}} : Item{kNav, page, {}};
     Relayout(true);
 }
 
@@ -1998,6 +2182,11 @@ Values ValuesFromSettings() {
     v.on[kPinTopmost] = st.pinTopmost;
     v.on[kLongPress] = st.longPressPopup;
     v.on[kPinned] = st.showPinnedApps;
+    v.on[kGroupWindows] = st.groupWindows;
+    v.on[kRankByUsage] = st.rankByUsage;
+    v.on[kTrayPinnedOnly] = st.trayPinnedOnly;
+    v.slider[kPreviewDelay] = st.previewDelayMs;
+    v.slider[kTrayColumns] = st.trayColumns;
     v.on[kFlashAlert] = st.flashAlert;
     v.on[kEdgePopup] = st.edgePopup;
     std::copy_n(st.modules, kSideCount, v.sides);
@@ -2248,6 +2437,11 @@ bool Apply() {
     if (changed(kPinTopmost)) g_settings.pinTopmost = s_v.on[kPinTopmost];
     if (changed(kLongPress)) g_settings.longPressPopup = s_v.on[kLongPress];
     if (changed(kPinned)) g_settings.showPinnedApps = s_v.on[kPinned];
+    if (changed(kGroupWindows)) g_settings.groupWindows = s_v.on[kGroupWindows];
+    if (changed(kRankByUsage)) g_settings.rankByUsage = s_v.on[kRankByUsage];
+    if (changed(kTrayPinnedOnly)) g_settings.trayPinnedOnly = s_v.on[kTrayPinnedOnly];
+    if (s_v.slider[kPreviewDelay] != s_initial.slider[kPreviewDelay]) g_settings.previewDelayMs = s_v.slider[kPreviewDelay];
+    if (s_v.slider[kTrayColumns] != s_initial.slider[kTrayColumns]) g_settings.trayColumns = s_v.slider[kTrayColumns];
     if (changed(kFlashAlert)) g_settings.flashAlert = s_v.on[kFlashAlert];
     if (changed(kEdgePopup)) g_settings.edgePopup = s_v.on[kEdgePopup];
     for (int side = 0; side < kSideCount; ++side)
@@ -2388,6 +2582,40 @@ void Activate(Item it) {
         case kHotkeyClear: SetHotkey(it.index, 0); break;
         case kHotkeyMode: SetHotkeyMode(it.index / kSegStride, it.index % kSegStride == 1); break;
         case kCheckNow: Update_CheckNow(true); break;
+        case kEnhancements:
+            SaveNow();
+            ShowEnhancements(s_hwnd);
+            return;
+        case kClearUsage:
+            if (MessageBoxW(s_hwnd, Tr(L"清除本机的应用使用次数和最近使用顺序？"), Tr(L"清除应用使用记录"),
+                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES) ClearAppUsage();
+            return;
+        case kRefreshTray:
+            LoadTrayPage();
+            Relayout(true);
+            return;
+        case kTrayEdit:
+        case kTrayPin:
+        case kTrayToggle: {
+            if (!Enabled(it)) return;
+            const auto entry = s_trayEntries[it.index];
+            if (it.kind == kTrayEdit) {
+                if (!Tray_Edit(s_hwnd, entry) || !s_hwnd) return;
+            } else if (it.kind == kTrayToggle && entry.app.folded && !entry.hidden) {
+                Tray_Used(entry.app);
+                Tray_Flush();
+            } else {
+                bool ok = it.kind == kTrayPin ? Tray_SetPinned(entry, !entry.pinned)
+                        : entry.hidden ? Tray_Restore(entry)
+                        : entry.offline ? Tray_SetPinned(entry, false)
+                        : Tray_HideIcon(entry.app);
+                if (!ok) MessageBeep(MB_ICONWARNING);
+            }
+            RefreshTrayEntries();
+            s_hover = s_press = {};
+            Relayout(true);
+            return;
+        }
         case kSwatch:
             if (PickColor(it.index == 1) && s_hwnd) PreviewPopup(false);
             break;
@@ -2405,7 +2633,8 @@ void Activate(Item it) {
         case kSection: SetPage(s_page, it.index); return;
         case kChip: RemoveExclude(it.index); return;
         case kAppPage:
-            s_appListPage += it.index;
+            if (s_page == kPageTray) s_trayListPage += it.index;
+            else s_appListPage += it.index;
             s_hover = s_press = {};
             s_focus = it;
             Relayout(true);
@@ -2579,6 +2808,8 @@ LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_ACTIVATE:
             // 每次回到前台都把键盘焦点放回来（DefWindowProc 本来会做），不然按键会变成系统键、按一下响一声
             if (LOWORD(wParam) != WA_INACTIVE && !HIWORD(wParam)) SetFocus(hwnd);
+            if (LOWORD(wParam) != WA_INACTIVE && s_page == kPageTray)
+                SetTimer(hwnd, kTimerTrayList, 200, nullptr);
             if (LOWORD(wParam) == WA_INACTIVE && s_capture >= 0) {  // 切走了就不录了
                 EndCapture();
                 Render();
@@ -2753,6 +2984,13 @@ LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case WM_TIMER:
             if (wParam == kTimerLive) LiveTick();
             else if (wParam == kTimerSave && s_drag < 0) SaveNow();
+            else if (wParam == kTimerTrayList && s_page == kPageTray && s_drag < 0 &&
+                     s_press.kind == kNoItem && !Tray_Loading()) {
+                KillTimer(hwnd, kTimerTrayList);
+                RefreshTrayEntries();
+                s_hover = {};
+                Relayout(true);
+            }
             return 0;
 
         case WM_APP_SHOT:
@@ -2788,6 +3026,8 @@ LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             EndCapture();
             KillTimer(hwnd, kTimerSave);
             KillTimer(hwnd, kTimerLive);
+            KillTimer(hwnd, kTimerTrayList);
+            s_trayEntries.clear();
             s_hwnd = nullptr;
             SaveNow();  // 还没到时候存的（比如拖着滑块关了窗口）
             SetUiEnglish(LanguageIsEnglish(g_settings.language));
@@ -2873,6 +3113,7 @@ void SettingsDialog_Show() {
     s_presets = LookPresets();
     s_fileNote.clear();
     s_v = s_initial;
+    if (s_page == kPageTray) s_trayEntries = Tray_Entries();
     s_hover = s_press = s_focus = {};
     s_showFocus = false;
     s_drag = -1;
@@ -2904,6 +3145,10 @@ void SettingsDialog_Show() {
     BOOL disable = TRUE;
     DwmSetWindowAttribute(s_hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &disable, sizeof(disable));
 
+    if (s_page == kPageTray) {
+        Tray_Refresh();
+        SetTimer(s_hwnd, kTimerTrayList, 200, nullptr);
+    }
     ApplyLook();
     CaptureBehind();  // 还没显示：直接截
     s_openedAt = NowMs();

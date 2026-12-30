@@ -192,13 +192,50 @@ RECT ShotArea(const RECT& window, float scale) {
 void Process(GlassShot& out, float scale, int style) {
     int hw = (out.w + 1) / 2, hh = (out.h + 1) / 2;
     std::vector<DWORD> half = HalfSize(out.raw, out.w, out.h, hw, hh);
-    float radius = style == kGlassWin11 ? 9.0f : 3.5f;
+    float radius = style == kGlassWin11 ? 9.0f : 4.5f;
     Blur(half, hw, hh, std::max(1, static_cast<int>(std::lround(radius * scale))));
-    Saturate(half, style == kGlassWin11 ? 1.2f : 1.45f);
+    Saturate(half, style == kGlassWin11 ? 1.2f : 1.38f);
     DoubleSize(half, hw, hh, out.blur, out.w, out.h);
 }
 
 }  // namespace
+
+void DrawLiquidRim(Gdiplus::Graphics& g, Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r,
+                   float scale, bool light, const Gdiplus::Color& rim) {
+    using namespace Gdiplus;
+    // 左上、右下接住面板轮廓的反光，背光处的细轮廓让白底上也能分出层次。
+    const float width = std::max(1.0f, 0.9f * scale);
+    Pen outline(Color(light ? 19 : 28, 16, 25, 50), width * 1.8f);
+    g.DrawPath(&outline, &path);
+    PointF start(r.X - 1, r.Y - 1), end(r.GetRight() + 1, r.GetBottom() + 1);
+    LinearGradientBrush reflection(start, end, rim, rim);
+    const BYTE alpha = rim.GetA();
+    const Color glints[] = {rim, Color(alpha / 2, 255, 255, 255), Color(alpha / 7, 255, 255, 255),
+                            Color(alpha * 3 / 4, 255, 255, 255)};
+    const REAL stops[] = {0, 0.22f, 0.65f, 1};
+    reflection.SetInterpolationColors(glints, stops, ARRAYSIZE(stops));
+    Pen edge(&reflection, width);
+    g.DrawPath(&edge, &path);
+}
+
+// 调节条上的白色滑块，沿着拖动方向略长。保持原有中心点和两端的可拖范围。
+void DrawLiquidThumb(Gdiplus::Graphics& g, float cx, float cy, float scale, bool hot, bool vertical) {
+    using namespace Gdiplus;
+    const float along = (hot ? 11.0f : 10.0f) * scale, across = (hot ? 8.5f : 7.5f) * scale;
+    const float rx = vertical ? across : along, ry = vertical ? along : across;
+    RectF r(cx - rx, cy - ry, 2 * rx, 2 * ry);
+    GraphicsPath path;
+    AddRoundRect(path, r, across);
+    GraphicsState state = g.Save();
+    g.TranslateTransform(0, 1.2f * scale);
+    SolidBrush shadow(Color(48, 8, 17, 35));
+    g.FillPath(&shadow, &path);
+    g.Restore(state);
+    LinearGradientBrush face(PointF(0, r.Y - 1), PointF(0, r.GetBottom() + 1),
+                             Color(255, 255, 255, 255), Color(238, 241, 246, 255));
+    g.FillPath(&face, &path);
+    DrawLiquidRim(g, path, r, scale, true, Color(235, 255, 255, 255));
+}
 
 bool Glass::Shoot(const RECT& window, float scale, int style, GlassShot& out, const GlassSnapshot* same, bool includeLayered) {
     RECT area = ShotArea(window, scale);
@@ -321,12 +358,13 @@ void Glass::Prepare(int width, int height, const Gdiplus::RectF& panel, float ra
     m_texels.assign(static_cast<size_t>(m_texW) * m_texH, Texel{});
 
     const float s = m_scale;
-    const float bevel = 18 * s;        // 边缘弯曲的宽度
-    const float refraction = 14 * s;   // 最外缘的折射位移
-    const float rimWidth = 1.3f * s;   // 高光细边的宽度
+    const bool liquid = m_style == kGlassLiquid;
+    // 窄侧栏两边的弯曲区域不相交。小圆角也保留一圈连续的折射。
+    const float bevel = std::min(20 * s, 0.40f * std::min(panel.Width, panel.Height));
+    const float rimWidth = std::max(1.0f, 1.12f * s);
     const float border = std::max(1.0f, std::round(s));  // Win11 原版的边框宽度
-    const float shadowSigma = 11 * s, shadowDy = 6 * s;
-    const float lx = -0.5f, ly = -0.866f;  // 光从左上方照过来
+    const float shadowSigma = (liquid ? 9.0f : 11.0f) * s, shadowDy = (liquid ? 4.5f : 6.0f) * s;
+    const float lx = -0.60f, ly = -0.80f;
 
     const float cx = panel.X + panel.Width / 2, cy = panel.Y + panel.Height / 2;
     const float hx = panel.Width / 2 - radius, hy = panel.Height / 2 - radius;
@@ -336,6 +374,8 @@ void Glass::Prepare(int width, int height, const Gdiplus::RectF& panel, float ra
     for (int y = 0; y < m_texH; ++y) {
         Texel* row = &m_texels[static_cast<size_t>(y) * m_texW];
         float py = y + 0.5f;
+        const float v = Clamp01((py - panel.Y) / panel.Height);
+        const float wash = (1 - v) * (1 - v);
         for (int x = 0; x < m_texW; ++x) {
             float px = x + 0.5f;
             float nx, ny;
@@ -348,6 +388,11 @@ void Glass::Prepare(int width, int height, const Gdiplus::RectF& panel, float ra
                 if (ds < shadowReach) {
                     float q = std::max(0.0f, ds + 2 * s);
                     shadow = std::exp(-q * q / twoSigma2);  // 深浅色玻璃的阴影浓淡不同，Render 时再乘
+                    if (liquid) {
+                        // 贴边阴影提供白底上的轮廓，外侧的投影更轻，避免在窗口边界截出横线。
+                        const float contact = Clamp01(1 - d / (4.0f * s));
+                        shadow = 0.66f * shadow + 0.34f * contact * contact;
+                    }
                     if (shadow < 0.008f) shadow = 0;
                 }
             }
@@ -361,25 +406,30 @@ void Glass::Prepare(int width, int height, const Gdiplus::RectF& panel, float ra
                 t.light = static_cast<BYTE>(std::lround(Clamp01(border + 0.5f - depth) * 255));
                 continue;
             }
-            if (depth < bevel) {
-                // 沿法线往里取样：边缘像凸透镜一样把背景放大
-                float k = 1 - depth / bevel;
-                float disp = refraction * k * k;
-                t.dx = -nx * disp;
-                t.dy = -ny * disp;
-                t.bevel = 1;
-            }
+            // 一层很淡的斜向反光。面板中央不做色散或额外的背景采样。
+            const float u = Clamp01((px - panel.X) / panel.Width);
+            t.gloss = static_cast<BYTE>(std::lround(wash * (1.0f - 0.5f * u) * 255));
+            if (depth >= bevel) continue;
 
-            // 高光：顶部一层光泽；边缘朝光的一侧有一道亮边，对侧有一道弱一些的反光；斜面上有柔和的泛光
-            float v = Clamp01((py - panel.Y) / panel.Height);
-            float ndl = nx * lx + ny * ly;
-            float facing = std::max(0.0f, ndl), away = std::max(0.0f, -ndl);
-            float spec = facing * facing * facing + 0.5f * away * away * away;
-            float rim = depth < 8 * rimWidth ? std::exp(-depth / rimWidth) : 0;
-            float edge = depth < bevel ? (1 - depth / bevel) * (1 - depth / bevel) : 0;
-            float light = Clamp01(spec * (0.85f * rim + 0.25f * edge) + 0.16f * rim);
+            // 外缘向内折射，内侧再轻微反向拉伸，位移和斜率都在接入平面时归零。
+            const float z = depth / bevel, k = 1 - z;
+            const float disp = bevel * (1.85f - 5.0f * z) * k * k;
+            t.dx = -nx * disp;
+            t.dy = -ny * disp;
+            t.bevel = 1;
+
+            // 左上主光与右下反射在圆角处汇聚。亮线、内侧暗带和回光分开，浅色背景上也能看见厚度。
+            const float ndl = nx * lx + ny * ly;
+            const float facing = std::max(0.0f, ndl), away = std::max(0.0f, -ndl);
+            const float rim = Clamp01(rimWidth + 0.5f - depth);
+            const float spec = facing * facing + 0.80f * away * away;
+            const float highlight = 0.12f + spec * (0.42f + 0.75f * std::abs(u + v - 1));
+            const float shoulder = Clamp01(1 - std::abs(depth / s - 2.8f) * 0.35f);
+            const float bounce = 8 * z * k * k * k;
+            const float light = Clamp01(highlight * rim + 0.22f * k * k * facing +
+                                        0.16f * bounce * away * away);
             t.light = static_cast<BYTE>(std::lround(light * 255));
-            t.gloss = static_cast<BYTE>(std::lround((1 - v) * (1 - v) * 255));  // 顶部光泽，强弱 Render 时按明暗乘
+            t.shade = static_cast<BYTE>(std::lround((0.060f + 0.065f * away) * shoulder * shoulder * 255));
         }
     }
 }
@@ -397,9 +447,9 @@ void Glass::SampleBevel(float x, float y, const Texel& t, float rgb[3]) const {
         rgb[0] = rgb[1] = rgb[2] = 32;
         return;
     }
-    rgb[0] = SampleChannel(m_blur, m_w, m_h, x + t.dx * 0.9f, y + t.dy * 0.9f, 16);
+    rgb[0] = SampleChannel(m_blur, m_w, m_h, x + t.dx * 0.96f, y + t.dy * 0.96f, 16);
     rgb[1] = SampleChannel(m_blur, m_w, m_h, x + t.dx, y + t.dy, 8);
-    rgb[2] = SampleChannel(m_blur, m_w, m_h, x + t.dx * 1.1f, y + t.dy * 1.1f, 0);
+    rgb[2] = SampleChannel(m_blur, m_w, m_h, x + t.dx * 1.04f, y + t.dy * 1.04f, 0);
 }
 
 void Glass::Render(DWORD* pixels, POINT origin, int slide, int slideX) const {
@@ -515,7 +565,8 @@ void Glass::RenderRows(DWORD* pixels, POINT origin, int slide, int slideX, int r
     const float shadowAlpha = win11 ? (m_light ? 0.16f : 0.3f) : (m_light ? 0.22f : 0.32f);
     // Win11 原版的边框：深色时叠白，浅色时叠黑
     const float borderTo = m_light ? 0.0f : 255.0f, borderAlpha = (m_light ? 0.1f : 0.12f) / 255.0f;
-    const float sheen = (m_light ? 0.12f : 0.07f) / 255.0f;
+    const float sheen = (m_light ? 0.115f : 0.055f) / 255.0f;
+    const bool lightSettings = m_settingsSurface && m_light && !win11 && !m_customTint;
     // 字和主题反过来的地方（见 SetFlip）：浅色主题上的白字，下面压到不比 flipBound 亮（往默认的深色着色推）；
     // 深色主题上的深色字，下面提到不比它暗（往默认的浅色着色推）。两种字在这两条线上都差不多清楚（对比度 5 左右），
     // 比主题自己的保底松，玻璃少变点样；挨着反过来的地方，照主题的保底也放松到这么多（looseBound），
@@ -562,9 +613,17 @@ void Glass::RenderRows(DWORD* pixels, POINT origin, int slide, int slideX, int r
             float flip = 0, nearby = 0;
             if (flips) FlipAt(tx, ty, flip, nearby);
             float b = nearby > 0 ? bound + (looseBound - bound) * nearby : bound;
-            float ta = tintAlpha;
-            if (m_light ? lum < b : lum > b) ta = std::min(0.94f, std::max(ta, (b - lum) / (tintL - lum) * guard));
+            float ta = tintAlpha, lift = 0;
+            if (lightSettings) {
+                // 深色背景上同时提亮三个通道，少叠白色，保留色差。亮背景只需一层薄薄的白色。
+                const float darkness = 1 - lum / 255.0f;
+                ta = 0.25f + 0.24f * darkness;
+                lift = 56.0f * darkness;
+            } else if (m_light ? lum < b : lum > b) {
+                ta = std::min(0.94f, std::max(ta, (b - lum) / (tintL - lum) * guard));
+            }
             float light = std::min(1.0f, t.light / 255.0f + t.gloss * sheen), cover = t.cover / 255.0f;
+            const float shade = t.shade / 255.0f;
             float a = cover + t.shadow * shadowAlpha / 255.0f * (1 - cover);
             const DWORD alphaByte = std::min<DWORD>(255, static_cast<DWORD>(a * 255 + 0.5f));
             DWORD out = alphaByte << 24;
@@ -585,9 +644,9 @@ void Glass::RenderRows(DWORD* pixels, POINT origin, int slide, int slideX, int r
                 }
             }
             for (int k = 0; k < 3; ++k) {
-                float col = c[k] + (tint[k] - c[k]) * ta;
+                float col = c[k] + (tint[k] - c[k]) * ta + lift;
                 if (flip > 0.001f) col += (alt[k] - col) * flip;
-                col += (255 - col) * light;
+                col += (255 - col) * light - col * shade;
                 if (win11) col += (borderTo - col) * (t.light * borderAlpha) + grain;
                 col = std::clamp(col, 0.0f, 255.0f);
                 const DWORD channel = std::min<DWORD>(alphaByte, static_cast<DWORD>(col * cover + 0.5f));

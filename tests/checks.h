@@ -12,6 +12,7 @@ struct Checks {
 };
 
 void CheckTrayIcons(Checks& checks);
+void CheckRecovery(Checks& checks);
 void CheckGlassLive(Checks& checks);
 void CheckTrayCursor(Checks& checks);
 void CheckTrayLegacySettings(Checks& checks);
@@ -38,3 +39,8 @@ void CheckThumbnailDpi(Checks& checks);
 void CheckElevation(Checks& checks);
 void CheckFloatWindows(Checks& checks);
 void CheckBrightness(Checks& checks);
+void CheckSmartSearch(Checks& checks);
+void CheckWindowManagement(Checks& checks);
+void CheckTrayManagement(Checks& checks);
+void CheckEnhancements(Checks& checks);
+void CheckPanelStress(Checks& checks);

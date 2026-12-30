@@ -53,6 +53,18 @@ int main(int argc, char** argv) {
         CheckFloatWindows(checks);
     } else if (name == "brightness") {
         CheckBrightness(checks);
+    } else if (name == "smart-search") {
+        CheckSmartSearch(checks);
+    } else if (name == "window-management") {
+        CheckWindowManagement(checks);
+    } else if (name == "tray-management") {
+        CheckTrayManagement(checks);
+    } else if (name == "enhancements") {
+        CheckEnhancements(checks);
+    } else if (name == "panel-stress") {
+        CheckPanelStress(checks);
+    } else if (name == "recovery") {
+        CheckRecovery(checks);
     } else {
         return 2;
     }

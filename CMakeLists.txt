@@ -18,8 +18,12 @@ set(TP_SOURCES
     src/pinned.cpp
     src/util.cpp
     src/diagnostics.cpp
+    src/features.cpp
+    src/window_tools.cpp
+    src/catalog.cpp
     src/elevation.cpp
     src/apps.cpp
+    src/search.cpp
     src/app_menu.cpp
     src/thumbnail.cpp
     src/update.cpp
@@ -62,7 +66,7 @@ endif()
 
 set(TP_WIN_LIBRARIES
     user32 gdi32 gdiplus shell32 comctl32 dwmapi shcore advapi32 ole32 uuid
-    oleaut32 dxva2 winhttp iphlpapi imm32 comdlg32)
+    oleaut32 dxva2 winhttp iphlpapi imm32 comdlg32 psapi)
 target_link_libraries(TaskbarPopup PRIVATE ${TP_WIN_LIBRARIES})
 
 if(MSVC)
@@ -82,13 +86,14 @@ if(BUILD_TESTING)
     enable_testing()
     set(TP_CHECK_SOURCES ${TP_SOURCES})
     # 这些模块在测试的翻译单元里编译，该处替换涉及桌面或 Explorer 的 Win32 调用。
-    list(REMOVE_ITEM TP_CHECK_SOURCES src/desktop_icons.cpp src/elevation.cpp src/float_windows.cpp src/fullscreen.cpp
+    list(REMOVE_ITEM TP_CHECK_SOURCES src/apps.cpp src/search.cpp src/catalog.cpp src/window_tools.cpp
+        src/desktop_icons.cpp src/elevation.cpp src/float_windows.cpp src/fullscreen.cpp
         src/hook.cpp src/indicators.cpp src/levels.cpp src/popup.cpp src/taskbar_anim.cpp
         src/settings_dialog.cpp src/thumbnail.cpp src/tray.cpp src/tray_drag.cpp)
     add_executable(TaskbarPopupChecks ${TP_CHECK_SOURCES}
         tests/checks.cpp tests/desktop_check.cpp tests/elevation_check.cpp tests/float_windows_check.cpp tests/fullscreen_check.cpp
-        tests/hook_check.cpp tests/ime_check.cpp tests/levels_check.cpp tests/popup_check.cpp
-        tests/settings_check.cpp tests/taskbar_anim_check.cpp tests/thumbnail_check.cpp tests/tray_check.cpp tests/tray_visual_check.cpp)
+        tests/hook_check.cpp tests/ime_check.cpp tests/levels_check.cpp tests/popup_check.cpp tests/recovery_check.cpp
+        tests/search_check.cpp tests/settings_check.cpp tests/taskbar_anim_check.cpp tests/thumbnail_check.cpp tests/tray_check.cpp tests/tray_visual_check.cpp)
     target_compile_definitions(TaskbarPopupChecks PRIVATE ${TP_WIN_DEFINITIONS})
     target_link_libraries(TaskbarPopupChecks PRIVATE ${TP_WIN_LIBRARIES})
     if(MSVC)
@@ -97,7 +102,8 @@ if(BUILD_TESTING)
     endif()
     foreach(check IN ITEMS tray-icons tray-legacy-settings tray-drag tray-animation tray-cursor glass-live settings-pages settings-transfer
                            desktop-restore host-settings panel-status ime edge-filter popup-dismiss diagnostic-summary
-                           fullscreen win-key mixed-dpi elevation float-windows brightness)
+                           fullscreen win-key mixed-dpi elevation float-windows brightness smart-search window-management tray-management
+                           enhancements panel-stress recovery)
         add_test(NAME ${check} COMMAND TaskbarPopupChecks ${check})
         set_tests_properties(${check} PROPERTIES TIMEOUT 30)
     endforeach()

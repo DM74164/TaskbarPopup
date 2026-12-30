@@ -2,6 +2,7 @@
 #include "../src/common.h"
 
 #include <utility>
+#include <psapi.h>
 
 namespace {
 
@@ -17,6 +18,41 @@ std::vector<DWORD> taps;
 std::vector<std::pair<HWND, bool>> trayClicks;
 HWND capturedMouse = nullptr;
 bool trayFixture = false;
+bool windowFixture = false;
+HWND movedWindow = nullptr;
+HMONITOR movedTo = nullptr;
+std::vector<HWND> savedOrder;
+RECT snapped{};
+WINDOWPLACEMENT fixtureRestored{};
+bool maximized = false, minimized = false, canResize = true;
+BOOL WINAPI FixtureZoomed(HWND hwnd) { return windowFixture ? maximized : ::IsZoomed(hwnd); }
+BOOL WINAPI FixtureIconic(HWND hwnd) { return windowFixture ? minimized : ::IsIconic(hwnd); }
+LONG_PTR WINAPI FixtureStyle(HWND, int kind) { return kind == GWL_STYLE && canResize ? WS_THICKFRAME : 0; }
+BOOL WINAPI FixturePlacement(HWND, WINDOWPLACEMENT* wp) {
+    wp->flags = WPF_RESTORETOMAXIMIZED;
+    return TRUE;
+}
+BOOL WINAPI RestorePlacement(HWND, const WINDOWPLACEMENT* wp) {
+    fixtureRestored = *wp;
+    return TRUE;
+}
+BOOL WINAPI FixtureSnap(HWND, HWND, int x, int y, int w, int h, UINT flags) {
+    snapped = {x, y, x + w, y + h};
+    return (flags & SWP_ASYNCWINDOWPOS) != 0;
+}
+BOOL WINAPI FixtureIsWindow(HWND hwnd) {
+    return windowFixture ? hwnd != nullptr : ::IsWindow(hwnd);
+}
+HMONITOR WINAPI FixtureMonitorFromPoint(POINT pt, DWORD flags) {
+    if (windowFixture) return pt.x < 0 ? kSecondary : kPrimary;
+    return ::MonitorFromPoint(pt, flags);
+}
+bool FixtureMoveWindow(HWND window, HMONITOR monitor) {
+    movedWindow = window;
+    movedTo = monitor;
+    return true;
+}
+void FixtureWindowOrder(const std::vector<HWND>& order) { savedOrder = order; }
 bool ctrlPressed = false;
 LONG eventTime = 0;
 int dragImages = 0, dissolves = 0;
@@ -46,6 +82,11 @@ HMONITOR WINAPI MonitorOfStart(HWND hwnd, DWORD) {
     return hwnd == kStart ? startMonitor : nullptr;
 }
 BOOL WINAPI FixtureMonitorInfo(HMONITOR monitor, LPMONITORINFO info) {
+    if (windowFixture && monitor == kSecondary) {
+        info->rcMonitor = {-1600, -100, 0, 900};
+        info->rcWork = {-1560, -100, 0, 900};
+        return TRUE;
+    }
     if (monitor != kPrimary) return ::GetMonitorInfoW(monitor, info);
     info->rcMonitor = {0, 0, 1200, 800};
     info->rcWork = {0, 0, 1200, 750};
@@ -69,9 +110,11 @@ UINT_PTR WINAPI FakeTimer(HWND, UINT_PTR id, UINT interval, TIMERPROC) {
 }
 BOOL WINAPI CancelTimer(HWND, UINT_PTR) { return TRUE; }
 BOOL WINAPI FixtureClientToScreen(HWND hwnd, LPPOINT point);
+bool rejectCapture = false;
+int volumeWrites = 0;
 HWND WINAPI FixtureSetCapture(HWND hwnd) {
     HWND old = capturedMouse;
-    capturedMouse = hwnd;
+    if (!rejectCapture) capturedMouse = hwnd;
     return old;
 }
 HWND WINAPI FixtureGetCapture() { return capturedMouse; }
@@ -132,6 +175,18 @@ void KeepTaskbarHidden() {}
 void RecordWinTap(DWORD vk) { taps.push_back(vk); }
 void RecordTrayClick(const TrayApp& app, bool right, TrayMenuAnchor) { trayClicks.emplace_back(app.iconId.hWnd, right); }
 void SkipTrayRefresh() {}
+std::vector<InstalledApp> fixtureMatches;
+std::wstring launchedApp;
+std::vector<InstalledApp> FixtureAppMatches(const std::wstring& filter, size_t limit) {
+    return windowFixture ? fixtureMatches : Apps_Match(filter, limit);
+}
+std::shared_ptr<Gdiplus::Bitmap> FixtureShellIcon(const std::wstring& name, int size) {
+    return windowFixture ? nullptr : ShellItemIcon(name, size);
+}
+void RecordLaunch(const std::wstring& target) {
+    if (windowFixture) launchedApp = target;
+    else LaunchApp(target);
+}
 bool BeginDragImage(HWND, POINT, int, std::shared_ptr<Gdiplus::Bitmap>) {
     ++dragImages;
     dragImageOpen = true;
@@ -172,6 +227,16 @@ void EndDragImage(bool dissolve) {
 }  // namespace app
 
 #define MonitorFromWindow MonitorOfStart
+#define MonitorFromPoint FixtureMonitorFromPoint
+#define IsWindow FixtureIsWindow
+#define MoveWindowToMonitor FixtureMoveWindow
+#define Windows_SetOrder FixtureWindowOrder
+#define IsIconic FixtureIconic
+#define IsZoomed FixtureZoomed
+#define GetWindowLongPtrW FixtureStyle
+#define GetWindowPlacement FixturePlacement
+#define SetWindowPlacement RestorePlacement
+#define SetWindowPos FixtureSnap
 #define GetMonitorInfoW FixtureMonitorInfo
 #define MonitorScale FixtureMonitorScale
 #define GetForegroundWindow ForegroundForPopup
@@ -212,6 +277,8 @@ void EndDragImage(bool dissolve) {
 #define Ime_Get ReadPanelIme
 #define Ime_Toggle TogglePanelIme
 #define Volume_Get ReadPanelVolume
+#define Volume_Set(value) ((void)(value), (void)++volumeWrites)
+#define Volume_SetMute(value) ((void)(value), (void)++volumeWrites)
 #define Battery_Get ReadPanelBattery
 #define Media_Get ReadPanelMedia
 #define Media_Query QueryPanelMedia
@@ -219,11 +286,19 @@ void EndDragImage(bool dissolve) {
 #define GetLocaleInfoEx FixtureLocaleInfo
 #define GetTimeFormatEx FixtureTimeFormat
 #define GetDateFormatEx FixtureDateFormat
+#define Apps_Match FixtureAppMatches
+#define ShellItemIcon FixtureShellIcon
+#define LaunchApp RecordLaunch
 #include "../src/popup.cpp"
+#undef LaunchApp
+#undef ShellItemIcon
+#undef Apps_Match
 #undef Media_Query
 #undef Media_Get
 #undef Battery_Get
 #undef Volume_Get
+#undef Volume_Set
+#undef Volume_SetMute
 #undef GetDateFormatEx
 #undef GetTimeFormatEx
 #undef ThemeIsLight
@@ -268,6 +343,16 @@ void EndDragImage(bool dissolve) {
 #undef MonitorScale
 #undef GetMonitorInfoW
 #undef MonitorFromWindow
+#undef MonitorFromPoint
+#undef IsWindow
+#undef MoveWindowToMonitor
+#undef Windows_SetOrder
+#undef IsIconic
+#undef IsZoomed
+#undef GetWindowLongPtrW
+#undef GetWindowPlacement
+#undef SetWindowPlacement
+#undef SetWindowPos
 
 namespace {
 
@@ -321,6 +406,31 @@ void CheckPanelStatusPolling(Checks& checks) {
     tick();
     checks.Expect(postedFrames == 3 && !s_panels[1].v_s_layerValid,
                   "a visible clock whose text changed schedules its own redraw");
+
+    s_sliders[0].capsule = true;
+    s_sliders[0].pill = false;
+    s_sliders[0].icon = RectF(0, 0, 20, 20);
+    s_sliders[0].box = RectF(0, 0, 100, 20);
+    s_sliders[0].a0 = 20;
+    s_sliders[0].a1 = 100;
+    const auto down = [&] { PanelProc(s_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(60, 10)); };
+    const auto upOverMute = [&] { PanelProc(s_hwnd, WM_LBUTTONUP, 0, MAKELPARAM(10, 10)); };
+    rejectCapture = true;
+    down();
+    upOverMute();
+    checks.Expect(s_drag == kNone && !volumeWrites, "failed slider capture cannot change or mute the volume");
+    rejectCapture = false;
+    down();
+    checks.Expect(s_drag == kVolumeTrack && capturedMouse == s_hwnd, "volume drag starts with capture");
+    capturedMouse = nullptr;
+    PanelProc(s_hwnd, WM_CAPTURECHANGED, 0, 0);
+    upOverMute();
+    checks.Expect(s_drag == kNone && !s_muted && volumeWrites == 1, "lost slider capture consumes the stray release");
+    down();
+    PanelProc(s_hwnd, WM_CANCELMODE, 0, 0);
+    upOverMute();
+    checks.Expect(s_drag == kNone && !capturedMouse && !s_muted && volumeWrites == 2,
+                  "cancelling a drag releases capture and cannot toggle a different control");
 
     s_open = false;
     StopStatusTimerIfIdle();
@@ -668,11 +778,60 @@ void CheckGlassLive(Checks& checks) {
     acrylic.Prepare(64, 48, RectF(8, 8, 48, 32), 8.0f);
     acrylic.Render(rendered.data(), {0, 0}, 0, 0);
     checks.Expect(rendered[24 * 64 + 32] >> 24 == 255, "a valid panel recovers after rejected dimensions");
-    const bool validPremult = std::all_of(rendered.begin(), rendered.end(), [](DWORD px) {
+    const auto premultiplied = [](DWORD px) {
         const DWORD a = px >> 24;
         return ((px >> 16) & 0xFF) <= a && ((px >> 8) & 0xFF) <= a && (px & 0xFF) <= a;
-    });
-    checks.Expect(validPremult, "Win11 acrylic grain preserves premultiplied RGB <= A invariant");
+    };
+    checks.Expect(std::all_of(rendered.begin(), rendered.end(), premultiplied),
+                  "Win11 acrylic grain preserves premultiplied RGB <= A invariant");
+    std::vector<DWORD> before = rendered;
+    acrylic.SetSettingsSurface(true);
+    acrylic.Render(rendered.data(), {}, 0);
+    checks.Expect(rendered == before, "the settings surface leaves acrylic pixels unchanged");
+
+    // 三档中性背景，前两档都低于旧版浅色衬底的亮度阈值。
+    constexpr int w = 220, h = 100;
+    GlassShot steps{{0, 0, w, h}, w, h, {}, {}};
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const DWORD gray = x < 75 ? 20u : x < 145 ? 100u : 220u;
+            steps.raw.push_back(0xff000000u | gray * 0x010101u);
+        }
+    }
+    steps.blur = steps.raw;
+    Glass liquid;
+    liquid.Adopt(std::move(steps), 1);
+    liquid.SetLight(true);
+    liquid.SetSettingsSurface(true);
+    rendered.resize(w * h);
+    const RectF surface(8, 8, w - 16, h - 16);
+    liquid.Prepare(w, h, surface, 21);
+    liquid.Render(rendered.data(), {}, 0);
+    auto green = [&](int x, int y) { return static_cast<int>((rendered[y * w + x] >> 8) & 255); };
+    checks.Expect(green(40, 50) >= 150 && green(110, 50) > green(40, 50) + 8 && green(180, 50) > 220,
+                  "light settings lift dark backdrops without flattening shadow detail or dimming bright backgrounds");
+    checks.Expect(green(110, 8) > green(110, 18) + 20 && green(110, 91) > green(110, 88) + 20,
+                  "the liquid surface catches light on both sides of the rounded rim");
+    liquid.SetSettingsSurface(false);
+    liquid.SetTransparency(100);
+    liquid.Render(rendered.data(), {}, 0);
+    checks.Expect(green(40, 70) < 30, "the mini bar still honors full transparency on dark backgrounds");
+    liquid.SetTransparency(kDefaultGlassTransparency);
+    liquid.SetSettingsSurface(true);
+    liquid.SetTint(true, RGB(220, 230, 248));
+    liquid.Render(rendered.data(), {}, 0);
+    before = rendered;
+    liquid.SetSettingsSurface(false);
+    liquid.Render(rendered.data(), {}, 0);
+    checks.Expect(before == rendered, "custom tint bypasses the light settings backdrop adjustment");
+    for (float scale : {0.75f, 1.5f, 2.0f}) {
+        liquid.SetScale(scale);
+        liquid.Prepare(w, h, surface, 21 * scale);
+        liquid.Render(rendered.data(), {}, 4, -3);
+        checks.Expect(rendered.front() == 0 && rendered.back() == 0 &&
+                          std::all_of(rendered.begin(), rendered.end(), premultiplied),
+                      "sliding liquid glass clips to the canvas and keeps premultiplied corners across DPI scales");
+    }
 }
 
 void CheckDiagnosticSummary(Checks& checks) {
@@ -684,6 +843,8 @@ void CheckDiagnosticSummary(Checks& checks) {
     DiagnosticNote(L"点击迷你栏外侧，收起");
     s_metrics = {NowMs() - 2000, 24, 2000, 327680, 8, kEdgeLeft};
     const auto summary = DiagnosticSummary();
+    checks.Expect(summary.find(L"MiB") != summary.npos && summary.find(L"GDI") != summary.npos &&
+                  summary.find(L"托盘刷新") != summary.npos, "performance counters include memory, GDI and tray activity");
     checks.Expect(summary.find(L"TaskbarPopup v") != std::wstring::npos && summary.find(L"Windows 内部版本") != std::wstring::npos &&
                       summary.find(L"迷你栏收起时 CPU") != std::wstring::npos,
                   "the diagnostic summary includes version and CPU measurement context");
@@ -693,6 +854,13 @@ void CheckDiagnosticSummary(Checks& checks) {
     checks.Expect(summary.find(L"左栏最近一次打开，首帧 24.0 毫秒，后台截图 8 次") != std::wstring::npos &&
                       summary.find(L"4.0 次/秒，平均 40960 像素/次") != std::wstring::npos,
                   "opening and background capture measurements are reported with units");
+    SetUiEnglish(true);
+    s_lastSearchMs = 2.5;
+    const auto english = PerformanceText();
+    checks.Expect(english.find(L"First frame 24.0 ms") != english.npos &&
+                  english.find(L"CPU while hidden") != english.npos && english.find(L"Private") != english.npos &&
+                  english.find(L"Last search processing  2.5 ms") != english.npos, "English performance measurements");
+    SetUiEnglish(false);
 }
 
 void SetTrayFixture(std::vector<app::TrayApp> apps);
@@ -768,6 +936,26 @@ void CheckTrayDrag(Checks& checks) {
     };
     openFixture(0, kEdgeBottom, {0, 0, 900, 600});
     openFixture(1, kEdgeLeft, {-700, 0, 0, 600});
+
+    statusFixture = true;
+    s_panels[1].v_s_drag = kVolumeTrack;
+    SetTrayFixture({first});
+    Popup_TrayChanged();
+    checks.Expect(s_tray.size() == 2 && s_panels[1].v_s_tray.size() == 2,
+                  "a background scan cannot move a slider being dragged on a peer panel");
+    s_panels[1].v_s_drag = kNone;
+    PollPanelStatus();
+    checks.Expect(s_tray.size() == 1 && s_panels[1].v_s_tray.size() == 1, "deferred scan updates both panels");
+    s_menuOpen = true;
+    SetTrayFixture({first, second});
+    Popup_TrayChanged();
+    checks.Expect(s_tray.size() == 1, "a tray refresh waits for the menu to close");
+    s_menuOpen = false;
+    PollPanelStatus();
+    checks.Expect(s_tray.size() == 2 && s_panels[1].v_s_tray.size() == 2,
+                  "a scan received in a menu is applied without waiting for the next scan");
+    statusFixture = false;
+    if (s_tray.size() != 2) RefreshTrayPanels();
 
     auto trayPosition = [](int index) {
         const RectF box = ModRect(kModTray, TrayCellRect(index));
@@ -861,5 +1049,359 @@ void CheckTrayDrag(Checks& checks) {
     ctrlPressed = false;
     checks.Expect(s_tray.size() == 5 && TrayOnPage(4) && Tray_SameIcon(s_tray[4], many.back()),
                   "undo after reopening in the compact bar reveals the restored icon on its original page");
+    s_compact = false;
+    g_settings.trayColumns = 3;
+    openFixture(0, kEdgeBottom, {0, 0, 900, 600});
+    const POINT third = trayPosition(2);
+    checks.Expect(TrayPages() == 1 && TrayAt(third.x, third.y) == 2 && TrayOnPage(4),
+                  "three stacked columns put five icons on one page with correct hit targets");
+    mouse(WM_LBUTTONDOWN, trayPosition(0), 10000);
+    mouse(WM_MOUSEMOVE, third, 10300);
+    mouse(WM_LBUTTONUP, third, 10400);
+    checks.Expect(s_tray.size() == 5 && Tray_SameIcon(s_tray[2], first) && !dragImageOpen,
+                  "drop on another icon reorders instead of hiding or opening");
+    g_settings.trayStyle = kTrayRow;
+    openFixture(0, kEdgeBottom, {0, 0, 900, 600});
+    checks.Expect(TrayRowVisible() == 3 && TrayScrolls(), "row count also applies to large icons");
+    const auto clicksBefore = trayClicks.size();
+    const auto departed = trayPosition(0);
+    mouse(WM_LBUTTONDOWN, departed, 10600);
+    SetTrayFixture({many.back()});
+    Popup_TrayChanged();
+    mouse(WM_LBUTTONUP, departed, 10700);
+    checks.Expect(trayClicks.size() == clicksBefore && s_open && s_tray.size() == 1,
+                  "a tray replacement during a press activates neither the old nor the new icon");
+    mouse(WM_LBUTTONDOWN, trayPosition(0), 11000);
+    capturedMouse = nullptr;
+    mouse(WM_LBUTTONUP, trayPosition(0), 11050);
+    checks.Expect(trayClicks.size() == clicksBefore && s_open && s_iconPress.index < 0,
+                  "release without capture cannot activate a tray icon before WM_CAPTURECHANGED arrives");
     SetTrayFixture({});
+}
+
+void CheckWindowManagement(Checks& checks) {
+    using namespace app;
+    trayFixture = windowFixture = true;
+    InitPanelStates();
+    g_settings = Settings{};
+    g_settings.rankByUsage = false;
+    s_hwnd = reinterpret_cast<HWND>(0x5200);
+    s_panelHwnd[0] = s_hwnd;
+    s_open = true;
+    s_anim = Anim::Showing;
+    s_bounds = {0, 0, 1200, 800};
+    s_edge = kEdgeBottom;
+    s_align = kAlignCenter;
+    s_look = LookFromSettings();
+    Tile first, second, third;
+    first.hwnd = kStart;
+    first.appKey = L"editor";
+    first.title = first.search = L"记事本";
+    second.hwnd = kEdgeForeground;
+    second.appKey = L"chat";
+    second.title = second.search = L"微信";
+    third = first;
+    third.hwnd = reinterpret_cast<HWND>(0x5203);
+    third.title = third.search = L"文档";
+    third.active = true;
+    s_allItems = {first, second, third};
+    s_items = GroupTiles(s_allItems);
+    checks.Expect(s_items.size() == 2 && s_items.front().windows.size() == 2 && s_items.front().hwnd == third.hwnd,
+                  "the active window represents its stack");
+    checks.Expect(SnapWindow(kEdgeForeground, 0) && snapped.left == -1560 && snapped.top == -100 &&
+                  snapped.right == -780 && snapped.bottom == 900, "a normal window snaps in screen coordinates");
+    maximized = true;
+    checks.Expect(SnapWindow(kEdgeForeground, 5) && fixtureRestored.rcNormalPosition.left == -820 &&
+                  fixtureRestored.rcNormalPosition.bottom == 900 && fixtureRestored.rcNormalPosition.right == -40 &&
+                  fixtureRestored.showCmd == SW_SHOWNOACTIVATE && fixtureRestored.flags == WPF_ASYNCWINDOWPLACEMENT,
+                  "a maximized window restores once with workspace offsets for a left-side taskbar");
+    maximized = false;
+    minimized = true;
+    checks.Expect(SnapWindow(kEdgeForeground, 2) && fixtureRestored.rcNormalPosition.left == -1600 &&
+                  fixtureRestored.rcNormalPosition.bottom == 400, "a minimized window restores to the upper left quarter");
+    minimized = canResize = false;
+    checks.Expect(!SnapWindow(kEdgeForeground, 1), "fixed-size windows do not receive snap requests");
+    canResize = true;
+    auto hits = GroupTiles(s_allItems, L"jsb");
+    checks.Expect(hits.size() == 1 && hits[0].hwnd == kStart, "initials filter individual windows before grouping");
+    FitTiles();
+    UpdatePlacement();
+    auto tileAt = [](int index) {
+        const auto r = TileRect(index);
+        return MAKELPARAM(static_cast<WORD>(r.X + r.Width / 2), static_cast<WORD>(r.Y + r.Height / 2));
+    };
+    s_multiBar = true;
+    s_placed = kEdgeBottomLeft;
+    {
+        const auto snapshot = s_allItems;
+        InPanel other(1);
+        s_open = s_multiBar = true;
+        s_placed = kEdgeBottomLeft;
+        s_edge = kEdgeLeft;
+        s_anim = Anim::Showing;
+        s_bounds = {0, 0, 1200, 800};
+        s_look = LookFromSettings();
+        s_hwnd = reinterpret_cast<HWND>(0x5266);
+        s_panelHwnd[1] = s_hwnd;
+        s_allItems = snapshot;
+        s_items = GroupTiles(s_allItems);
+        s_sel = 1;
+        s_keyNav = true;
+        FitTiles();
+        UpdatePlacement();
+        checks.Expect(WindowsShown(), "second panel has windows");
+    }
+    const auto start = tileAt(1), end = tileAt(2);
+    g_settings.previewDelayMs = 850;
+    s_hover = 1;
+    s_anim = Anim::None;
+    SyncThumb();
+    checks.Expect(lastTimerMs == 850, "hovering the stack uses the configured thumbnail delay");
+    HideThumb();
+    s_anim = Anim::Showing;
+    PanelProc(s_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, start);
+    PanelProc(s_hwnd, WM_MOUSEMOVE, MK_LBUTTON, end);
+    PanelProc(s_hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+    PanelProc(s_hwnd, WM_LBUTTONUP, 0, end);
+    checks.Expect(!capturedMouse && !dragImageOpen && savedOrder.empty() && s_open, "Esc cancels a window drag");
+    PanelProc(s_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, start);
+    PanelProc(s_hwnd, WM_MOUSEMOVE, MK_LBUTTON, end);
+    PanelProc(s_hwnd, WM_LBUTTONUP, 0, end);
+    checks.Expect(savedOrder == std::vector<HWND>{second.hwnd, first.hwnd, third.hwnd} &&
+                  GroupTiles(s_allItems).front().hwnd == second.hwnd && s_items.back().windows.size() == 2,
+                  "dragging a stack moves its windows together, including after clearing the filter");
+    g_settings.groupWindows = false;
+    {
+        InPanel other(1);
+        checks.Expect(s_items.front().hwnd == second.hwnd && s_allItems.front().hwnd == second.hwnd &&
+                      s_sel == 2 && s_items[1].ContainsWindow(first.hwnd),
+                      "another open panel reflects the order and keeps its selected stack");
+        Tile pin, local;
+        pin.launch = L"pin";
+        local.hwnd = reinterpret_cast<HWND>(0x5204);
+        s_allItems = {pin, second, local, first, third};
+        s_filter = L"jsb";
+        ApplyFilter();
+    }
+    s_items = GroupTiles(s_allItems);
+    checks.Expect(s_items.size() == 3 && ReorderWindowTiles(2, 1) && s_allItems[1].hwnd == third.hwnd,
+                  "unmerged windows can be reordered independently");
+    {
+        InPanel other(1);
+        checks.Expect(s_filter == L"jsb" && s_items.size() == 1 && s_items.front().hwnd == first.hwnd,
+                      "a filtered panel keeps its query and selection during a reorder");
+        s_filter.clear();
+        ApplyFilter();
+        checks.Expect(s_items.size() == 5 && s_items[0].launch == L"pin" && s_items[1].hwnd == second.hwnd &&
+                      s_items[2].hwnd == reinterpret_cast<HWND>(0x5204) && s_items[3].hwnd == third.hwnd &&
+                      s_items[4].hwnd == first.hwnd, "only shared windows exchange slots when the filter clears");
+        s_open = s_multiBar = false;
+        s_panelHwnd[1] = nullptr;
+    }
+    s_multiBar = false;
+    s_placed = kEdgeBottom;
+    s_filter = L"wx";
+    checks.Expect(!ReorderWindowTiles(0, 1), "a sorted search cannot rewrite window order");
+    s_filter.clear();
+    const std::vector<HWND> ring = {first.hwnd, second.hwnd, third.hwnd};
+    checks.Expect(CycleWindow(ring, first.hwnd, -1) == third.hwnd && CycleWindow(ring, third.hwnd, 1) == first.hwnd &&
+                  CycleWindow(ring, nullptr, 1) == first.hwnd && !CycleWindow({first.hwnd}, first.hwnd, 1),
+                  "wheel traversal wraps in both directions and skips single windows");
+    const RECT work{-1919, -120, 0, 959};
+    const RECT left = SnapRect(work, 0), right = SnapRect(work, 1);
+    const RECT tl = SnapRect(work, 2), tr = SnapRect(work, 3), bl = SnapRect(work, 4), br = SnapRect(work, 5);
+    checks.Expect(left.left == work.left && left.right == right.left && right.right == work.right &&
+                  left.bottom == work.bottom && tl.right == tr.left && tl.bottom == bl.top && tr.bottom == br.top &&
+                  bl.right == br.left && br.right == work.right && br.bottom == work.bottom && tl.top == work.top,
+                  "halves and quarters cover a negative-origin odd-size work area exactly");
+    FitTiles();
+    UpdatePlacement();
+    const auto origin = tileAt(3);
+    const LPARAM other = MAKELPARAM(static_cast<WORD>(-200 - s_pos.x), 0);
+    PanelProc(s_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, origin);
+    PanelProc(s_hwnd, WM_MOUSEMOVE, MK_LBUTTON, other);
+    PanelProc(s_hwnd, WM_LBUTTONUP, 0, other);
+    checks.Expect(movedWindow == kStart && movedTo == kSecondary && !s_open, "cross-display drops move only the selected window");
+    s_open = true;
+    g_settings.groupWindows = true;
+    s_items = GroupTiles(s_allItems);
+    checks.Expect(SwitchByWheel(2, 1) && fixtureForeground == first.hwnd && !s_open, "wheel activates the next live stack member");
+    g_settings.groupWindows = false;
+    s_open = true;
+    s_anim = Anim::Showing;
+    s_filter.clear();
+    s_lockedItemsW = 0;
+    s_first = 0;
+    first.title = first.search = L"planning - editor";
+    second.title = second.search = L"notes - editor";
+    third.title = third.search = L"misc - editor";
+    s_allItems = s_items = {first, second, third};
+    FitTiles();
+    UpdatePlacement();
+    s_filter = L"editor";
+    ApplyFilter();
+    statusFixture = true;
+    s_menuOpen = true;
+    fixtureMatches = {{L"Editor", L"editor-a", L"editor", 1000}, {L"Editor", L"editor-b", L"editor", 990},
+                      {L"Other", L"EDITOR-B", L"editor", 980}};
+    Popup_RefreshCatalog(true);
+    checks.Expect(s_items.size() == 3, "menu keeps existing search targets stable");
+    s_menuOpen = false;
+    PollPanelStatus();
+    checks.Expect(s_items.size() == 5, "deferred results preserve distinct same-name apps and merge duplicate targets");
+    statusFixture = false;
+    s_allItems.front().appKey = L"id:editor.exe";
+    fixtureMatches = {{L"Editor", L"shell:AppsFolder\\Editor.exe", L"editor", 1000},
+                      {L"planning - editor", L"ms-settings:sound", L"editor", 980}};
+    ApplyFilter();
+    checks.Expect(s_items.size() == 4 && s_items.front().launch == L"ms-settings:sound",
+                  "a window suppresses its app ID, never an unrelated target with its title");
+    fixtureMatches.clear();
+    ApplyFilter();
+    const auto ptDown = tileAt(1);
+    checks.Expect(s_items.size() == 3 && s_items[0].hwnd == first.hwnd &&
+                      HitTest(GET_X_LPARAM(ptDown), GET_Y_LPARAM(ptDown)) == 1,
+                  "mouse down hits the first running match");
+    PanelProc(s_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, ptDown);
+    fixtureMatches = {{L"Editor", L"editor-a", L"editor", 1000}};
+    PanelProc(s_hwnd, WM_APP_APPS, 0, 0);
+    checks.Expect(s_items.front().hwnd == first.hwnd, "the result list stays in place during a mouse press");
+    PanelProc(s_hwnd, WM_LBUTTONUP, 0, ptDown);
+    checks.Expect(launchedApp.empty() && !capturedMouse && s_open && s_items.front().launch == L"editor-a",
+                  "a new top result cannot take a click meant for a window");
+    PanelProc(s_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, ptDown);
+    fixtureMatches.front().launch = L"editor-b";
+    PanelProc(s_hwnd, WM_APP_APPS, 0, 0);
+    PanelProc(s_hwnd, WM_LBUTTONUP, 0, ptDown);
+    checks.Expect(launchedApp.empty() && s_open, "two launch targets with the same name are not interchangeable");
+    PanelProc(s_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, ptDown);
+    PanelProc(s_hwnd, WM_APP_APPS, 0, 0);
+    PanelProc(s_hwnd, WM_LBUTTONUP, 0, ptDown);
+    checks.Expect(launchedApp == L"editor-b" && !s_open, "an unchanged search result still launches after refresh");
+    fixtureMatches.clear();
+    launchedApp.clear();
+    windowFixture = trayFixture = false;
+}
+
+void CheckPanelStress(Checks& checks) {
+    using namespace app;
+    Gdiplus::GdiplusStartupInput input;
+    ULONG_PTR token{};
+    if (Gdiplus::GdiplusStartup(&token, &input, nullptr) != Gdiplus::Ok) {
+        checks.Expect(false, "start graphics for the panel soak");
+        return;
+    }
+    trayFixture = windowFixture = true;
+    g_settings = Settings{};
+    g_settings.rankByUsage = false;
+    g_settings.extra.magnify = true;
+    g_settings.extra.dynamicAccent = true;
+    InitPanelStates();
+    wchar_t duration[12]{};
+    GetEnvironmentVariableW(L"TP_STRESS_SECONDS", duration, ARRAYSIZE(duration));
+    const auto seconds = std::min(86400UL, std::wcstoul(duration, nullptr, 10));
+    const double started = NowMs();
+    DWORD beforeGdi = 0, beforeUser = 0, beforeHandles = 0;
+    PROCESS_MEMORY_COUNTERS_EX base{};
+    int rounds = 0;
+    {
+        auto icon = std::make_shared<Bitmap>(32, 32, PixelFormat32bppPARGB);
+        { Graphics paint(icon.get()); paint.Clear(Color(255, 33, 90, 196)); }
+        Bitmap surface(900, 600, PixelFormat32bppPARGB);
+        Graphics graphics(&surface);
+        graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+        while (rounds < 1000 || NowMs() - started < seconds * 1000.0) {
+            if (rounds == 100) {
+                beforeGdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+                beforeUser = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+                GetProcessHandleCount(GetCurrentProcess(), &beforeHandles);
+                GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&base), sizeof(base));
+            }
+            InPanel panel(rounds % 3);
+            s_panelHwnd[s_cur] = s_hwnd = reinterpret_cast<HWND>(0x6200 + static_cast<INT_PTR>(s_cur));
+            s_open = true;
+            s_anim = Anim::Showing;
+            s_edge = s_cur == 0 ? kEdgeBottom : s_cur == 1 ? kEdgeLeft : kEdgeRight;
+            s_bounds = s_cur == 0 ? RECT{0,0,900,600} : RECT{-900,-100,0,500};
+            s_scale = s_monitorScale = 1.0f + (rounds % 5) * .25f;
+            s_look = LookFromSettings();
+            s_glass.SetLight((rounds / 3) % 2 == 0);
+            s_sliderOn[0] = s_hasVolume = true;
+            s_sliderPill[0] = (rounds / 6) % 2 == 0;
+            s_volume = .55f;
+            s_filter.clear();
+            s_allItems.clear();
+            g_settings.groupWindows = (rounds % 2) != 0;
+            s_first = 0;
+            s_lockedItemsW = 0;
+            for (int i = 0; i < 24; ++i) {
+                Tile item;
+                item.hwnd = reinterpret_cast<HWND>(0x7100 + static_cast<INT_PTR>(i));
+                item.title = item.search = L"editor " + std::to_wstring(i);
+                item.appKey = std::to_wstring(i % 6);
+                item.active = !i;
+                item.icon = icon;
+                s_allItems.push_back(std::move(item));
+            }
+            s_items = GroupTiles(s_allItems);
+            UpdateIconAccent();
+            FitTiles();
+            FitScreen();
+            UpdatePlacement();
+            s_hover = 1;
+            UpdateLens(NowMs());
+            graphics.Clear(Color(0,0,0,0));
+            const auto r = TileRect(1);
+            s_pillIndex = 1;
+            s_pillAt = PointF(r.X, r.Y);
+            DrawPill(graphics);
+            s_pillIndex = -1;
+            DrawTile(graphics, 1);
+            DrawSlider(graphics, 0);
+            checks.Expect(graphics.GetLastStatus() == Ok, "hover highlight and volume slider draw on every panel edge");
+            s_filter = L"edtr";
+            ApplyFilter();
+            if (!s_look.customAccent || s_items.empty() || s_visible < 1) {
+                checks.Expect(false, "mixed-DPI reopen, icon color and search");
+                break;
+            }
+            const auto target = TileRect(1);
+            LPARAM pt = MAKELPARAM(static_cast<WORD>(target.X + target.Width / 2), static_cast<WORD>(target.Y + target.Height / 2));
+            PanelProc(s_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+            if (rounds % 7 == 0) {
+                s_knownBrightness.emplace_back(reinterpret_cast<HMONITOR>(42), 80);
+                Popup_DisplayChanged();
+                checks.Expect(s_knownBrightness.empty() && !s_open && !capturedMouse,
+                              "unplugging a monitor clears panel capture and stale brightness");
+            } else PanelProc(s_hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+            PanelProc(s_hwnd, WM_LBUTTONUP, 0, pt);
+            HideNow();
+            if (capturedMouse || s_open || s_iconPress.index >= 0 || dragImageOpen) {
+                checks.Expect(false, "closing releases drag and capture state");
+                break;
+            }
+            ++rounds;
+            if (seconds && rounds % 10 == 0) Sleep(5);
+        }
+        for (int slot : kPanelSlots) {
+            InPanel current(slot);
+            s_allItems.clear();
+            s_items.clear();
+            s_hwnd = s_panelHwnd[slot] = nullptr;
+        }
+        PROCESS_MEMORY_COUNTERS_EX mem{};
+        GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&mem), sizeof(mem));
+        DWORD handles = 0;
+        GetProcessHandleCount(GetCurrentProcess(), &handles);
+        DWORD gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+        DWORD user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+        std::printf("panel cycles %d, %.1f s, GDI %lu -> %lu, USER %lu -> %lu, handles %lu -> %lu, private KiB %zu -> %zu\n",
+                    rounds,(NowMs()-started)/1000,beforeGdi,gdi,beforeUser,user,beforeHandles,handles,
+                    base.PrivateUsage/1024,mem.PrivateUsage/1024);
+        checks.Expect(rounds >= 1000 && gdi <= beforeGdi+3 && user <= beforeUser+3 && handles <= beforeHandles+8,
+                      "repeated isolated panel lifetimes have bounded resource counts");
+        checks.Expect(mem.PrivateUsage < base.PrivateUsage + 16*1024*1024, "no sustained large private memory growth");
+    }
+    windowFixture = trayFixture = false;
+    Gdiplus::GdiplusShutdown(token);
 }

@@ -37,7 +37,6 @@ constexpr wchar_t kClassName[] = L"TaskbarPopupMini";
 constexpr UINT_PTR kTimerClock = 2;
 constexpr UINT_PTR kTimerIme = 13;
 constexpr UINT_PTR kTimerThumb = 3;  // 缩略图延迟出现 / 消失
-constexpr UINT kThumbShowMs = 400;
 constexpr UINT kThumbHideMs = 260;   // 给鼠标留出从图标移到缩略图的时间
 constexpr size_t kMaxAppMatches = 12;
 constexpr UINT WM_APP_FRAME = WM_APP + 20;  // 动画的下一帧
@@ -74,7 +73,7 @@ constexpr UINT kMediaCloseMs = 600;
 constexpr UINT_PTR kTimerLive = 12;               // 定时刷新玻璃后面的背景（和设置窗口一样实时变）
 constexpr UINT WM_APP_SHOT = WM_APP + 21;         // 后台截好背景了
 constexpr double kExcludeSettleMs = 50;           // 打开“截图时排除本窗口”以后等这么久再截
-constexpr int kStillTicks = 30;                   // 连续这么多次没变就算安静了
+constexpr int kStillTicks = 12;                   // 静止时取样间隔逐步变长
 constexpr DWORD kHoverLeaveMs = 600;    // 走开这么久就收起
 
 enum class Anim { None, Showing, Hiding };
@@ -117,6 +116,11 @@ struct Tile {
     int pinOrder = -1;    // 在系统固定列表中的顺序，关掉最后一个窗口时用来归位
     std::wstring appKey;
     std::vector<HWND> windows;  // 堆叠才有，按窗口顺序保存；hwnd 指向代表窗口
+    int score = 0;
+    bool local = false;
+    mutable std::vector<SearchIndex> searchIndex;
+
+    const std::wstring& UsageKey() const { return launch.empty() ? appKey : launch; }
 
     bool ContainsWindow(HWND h) const {
         return hwnd == h || std::find(windows.begin(), windows.end(), h) != windows.end();
@@ -191,6 +195,7 @@ UINT s_frameSeq = 0;       // 上一帧画完时的 s_vblankSeq（两条一起�
 std::vector<Tile> s_items;     // 现在显示的格子（打字筛选后的）
 std::vector<Tile> s_allItems;  // 每个窗口单独保留，筛选和关窗口后再从这里生成堆叠
 std::wstring s_filter;         // 打的字
+bool s_appsPending = false;    // 当前面板有等待交互结束的搜索结果
 float s_lockedItemsW = 0;      // 筛选期间格子区宽度不变（面板不跟着变窄变宽）；0 = 没锁
 float s_tileGrow = 1;          // 格子那段有空时格子放大补位的倍数，见 FitTiles
 float s_holderRoom = 0;        // 拖过长度时给媒体多留的长度（拖的长度不算媒体），见 FitTiles
@@ -202,7 +207,7 @@ int s_thumbIdx = -1;
 HWND s_prevForeground = nullptr;
 HWND s_keepPrevForeground = nullptr;  // 换到下一块屏幕重新弹出：收起时前台换了，还用原来的
 RECT s_bounds = {};  // 弹窗摆放的范围：任务栏露着时是工作区，藏起来时是整块屏幕
-int s_trayRowMax = 8;  // 一行大图标时托盘图标最多同时显示几个（竖排时屏幕放不下就少显示几个）
+int s_trayRowMax = 2;  // 沿栏的方向最多显示几列（竖排时是行数），堆叠时每列两个
 float s_scale = 1.0f;
 float s_monitorScale = 1.0f;
 bool s_dpiPending = false;
@@ -234,6 +239,7 @@ struct PanelMetrics {
     unsigned captures = 0;
     int edge = kEdgeBottom;
 } s_metrics;
+double s_lastSearchMs = -1;  // 只记最近一次按键筛选的处理时间，不记内容。各栏共用。
 
 const wchar_t* PanelName(int edge) {
     static const wchar_t* const names[] = {L"底栏", L"左栏", L"右栏"};
@@ -421,17 +427,29 @@ DWORD s_trayModeAt = 0;
 DWORD s_trayIdleAt = 0;        // 点完了、看不到菜单的时间；0 = 还在点或者菜单开着
 int s_trayHot = -1;            // 右键的那一格，菜单开着时一直亮着
 bool s_trayRefocused = false;  // 菜单关了以后已经试过把前台拿回来
-enum class TrayPressPhase { Pressed, Dragging, Cancelled };
-struct TrayPress {
+enum class IconPressPhase { Pressed, Dragging, Cancelled };
+struct IconPress {
     int index = -1;
     POINT origin{};
     DWORD time = 0;
     int distance = 0;
-    TrayPressPhase phase = TrayPressPhase::Pressed;
+    IconPressPhase phase = IconPressPhase::Pressed;
     bool outside = false;
     bool hasDragImage = false;
+    HWND window = nullptr;
+    int target = -1;
+    int zone = -1;
+    HMONITOR destination = nullptr;
+    std::wstring launch{};  // 没有窗口的应用按启动目标识别，避免异步排序后点到别的应用
+
+    bool IsTile() const { return window || !launch.empty(); }
+    bool SameTile() const {
+        if (index < 0 || index >= static_cast<int>(s_items.size())) return false;
+        const Tile& item = s_items[index];
+        return window ? item.hwnd == window : !item.hwnd && item.launch == launch;
+    }
 };
-TrayPress s_trayPress;
+IconPress s_iconPress;
 
 // Wi-Fi 和蓝牙开关（弹出时按设置定下来；这台电脑上没有的不显示）
 int s_radioCount = 0;              // 这次显示几个按钮
@@ -557,6 +575,31 @@ struct Tone {
 Color LookAccent() {
     if (!s_look.customAccent) return SystemAccent(ToneLight());
     return Color(255, GetRValue(s_look.accent), GetGValue(s_look.accent), GetBValue(s_look.accent));
+}
+
+// 只在打开或图标到达时采样，避开透明背景和灰色图案。
+void UpdateIconAccent() {
+    if (!g_settings.extra.dynamicAccent || g_settings.customAccent) return;
+    for (const auto& item : s_allItems) {
+        if (!item.active || !item.icon) continue;
+        auto& icon = *item.icon;
+        const UINT w = icon.GetWidth(), h = icon.GetHeight();
+        int best = 30;
+        for (UINT y = 0; y < h; y += std::max(1u,h/10)) {
+            for (UINT x = 0; x < w; x += std::max(1u,w/10)) {
+                Color c;
+                if (icon.GetPixel(x,y,&c) != Ok || c.GetA() < 160) continue;
+                const int r = c.GetR(), g = c.GetG(), b = c.GetB();
+                const int score = std::max({r,g,b}) - std::min({r,g,b});
+                if (score <= best) continue;
+                best = score;
+                auto contrast = [](int v) { return s_look.light ? v * 3 / 4 : 55 + v * 200 / 255; };
+                s_look.accent = RGB(contrast(r),contrast(g),contrast(b));
+                s_look.customAccent = true;
+            }
+        }
+        break;
+    }
 }
 
 // 按值返回：一次画的东西里有几块配色不一样，不能共用一份
@@ -975,17 +1018,18 @@ void ComputeSequence() {
     L.bottomGap = s_compact ? Px(4) : L.margin;
     L.bubbleW = vertical ? Px(280) : 0;
 
-    // 托盘图标：一行大图标时最多同时显示 kMaxTrayRow 个，多的滚着看；堆叠时 2×2 一页，和窗口格子一样大，多的翻页看。
+    // 自动时保持原有尺寸。指定列数是上限，小屏、短侧栏和自定义框仍要留出空间。
     // 竖排时“一行大图标”样式的格子竖着一个个往下排
     int trayCount = static_cast<int>(s_tray.size());
-    s_trayRowMax = kMaxTrayRow;
+    s_trayRowMax = g_settings.trayColumns ? g_settings.trayColumns : s_trayStyle == kTrayRow ? kMaxTrayRow : 2;
     if (s_trayStyle == kTrayRow) {
         L.cellW = vertical ? L.tile : L.tile * 40 / 48;
         L.cellH = vertical ? L.tile * 40 / 48 : L.tile;
         L.trayW = std::min(trayCount, s_trayRowMax) * (vertical ? L.cellH : L.cellW);
     } else {
         L.cellW = L.cellH = L.tile / 2;
-        L.trayW = trayCount > 0 ? L.tile : 0;
+        if (g_settings.trayColumns) s_trayRowMax = std::min(s_trayRowMax, std::max(1, (trayCount + 1) / 2));
+        L.trayW = trayCount > 0 ? s_trayRowMax * L.cellW : 0;
     }
     if (TrayHolder()) L.trayW = s_trayStyle == kTrayRow ? (vertical ? L.cellH : L.cellW) : L.tile;
     int n = static_cast<int>(s_items.size());
@@ -1016,6 +1060,14 @@ void ComputeSequence() {
         L.rowH = std::max(L.rowH, need);
     }
 
+    if (!vertical && trayCount && g_settings.trayColumns && !FreeLayout()) {
+        float len = ModuleLen(L, kModTray);
+        float limit = CustomLength() > 0 ? CustomLength() : ScreenSide() * 0.85f;
+        float space = limit - 2 * L.margin - (fixed - len) - L.wTile;
+        s_trayRowMax = std::clamp(static_cast<int>(space / (L.cellW * L.modK[kModTray])), 1, s_trayRowMax);
+        L.trayW = std::min(trayCount, s_trayRowMax) * L.cellW;
+        fixed += ModuleLen(L, kModTray) - len;
+    }
     if (vertical) {
         // 从上到下：开始按钮、各模块（默认是格子、托盘图标、媒体、输入法、电量、时钟），最后是两根竖的调节条、Wi-Fi 和蓝牙按钮
         float radiosH = s_radioCount > 0 ? Px(8) + s_radioCount * L.radioH + (s_radioCount - 1) * L.radioGap : 0;
@@ -1025,8 +1077,8 @@ void ComputeSequence() {
         // 不够长时至少留一个窗口格子：托盘图标少显示几个（多的滚着看），还不够就把调节条变短
         float trayLen = ModuleLen(L, kModTray);
         float room = maxLen - L.wTile - (fixed - trayLen + L.rowGap + L.sliderH + radiosH);
-        if (s_trayStyle == kTrayRow && trayCount > 0 && trayLen > room) {
-            s_trayRowMax = std::clamp(static_cast<int>(room / (L.cellH * L.modK[kModTray])), 1, kMaxTrayRow);
+        if ((s_trayStyle == kTrayRow || g_settings.trayColumns) && trayCount > 0 && trayLen > room) {
+            s_trayRowMax = std::clamp(static_cast<int>(room / (L.cellH * L.modK[kModTray])), 1, s_trayRowMax);
             L.trayW = std::min(trayCount, s_trayRowMax) * L.cellH;
             fixed += ModuleLen(L, kModTray) - trayLen;
             trayLen = ModuleLen(L, kModTray);
@@ -1209,6 +1261,9 @@ void ComputeLayout() {
     }
     ComputeSequence();
     if (FreeLayout()) ApplyFreeLayout(s_L);
+    const int count = static_cast<int>(s_tray.size());
+    s_trayFirst = std::clamp(s_trayFirst, 0, std::max(0, count - s_trayRowMax));
+    s_trayPage = std::clamp(s_trayPage, 0, std::max(0, count - 1) / (2 * s_trayRowMax));
 }
 
 // 排好布局。格子那段有空（关掉了一些模块，面板按调节条那行的最小长度来，或者拖过长度）时，格子按比例放大补上：
@@ -1402,7 +1457,7 @@ int RadioAt(int x, int y) {
 
 // 先冲过头一点再回弹，像液体一样有点弹性
 double EaseOutBack(double t) {
-    const double c1 = 1.1, c3 = c1 + 1;
+    const double c1 = 1.1 * g_settings.extra.spring / 100, c3 = c1 + 1;
     double u = t - 1;
     return 1 + c3 * u * u * u + c1 * u * u;
 }
@@ -1523,7 +1578,8 @@ int TrayCells() { return static_cast<int>(s_tray.size()); }
 // 一行大图标时同时显示几个
 int TrayRowVisible() { return std::min(TrayCells(), s_trayRowMax); }
 
-int TrayPages() { return s_trayStyle == kTrayRow ? 1 : (static_cast<int>(s_tray.size()) + 3) / 4; }
+int TrayPageSize() { return 2 * std::max(1, s_trayRowMax); }
+int TrayPages() { return s_trayStyle == kTrayRow ? 1 : (TrayCells() + TrayPageSize() - 1) / TrayPageSize(); }
 
 // 托盘图标多到要翻页（堆叠）或者滚动（一行大图标）
 bool TrayScrolls() { return s_trayStyle == kTrayRow ? TrayCells() > s_trayRowMax : TrayPages() > 1; }
@@ -1531,10 +1587,11 @@ bool TrayScrolls() { return s_trayStyle == kTrayRow ? TrayCells() > s_trayRowMax
 // 托盘图标那一段的左上角
 PointF TrayOrigin() { return Vertical() ? PointF(s_L.colX, s_L.trayY) : PointF(s_L.trayX, s_L.tileY); }
 
-// 堆叠时的那一页（2×2，和窗口格子一样大）
-RectF TrayGroupRect() { return RectF(TrayOrigin(), SizeF(s_L.tile, s_L.tile)); }
+RectF TrayGroupRect() {
+    return RectF(TrayOrigin(), Vertical() ? SizeF(s_L.tile, s_L.trayW) : SizeF(s_L.trayW, s_L.tile));
+}
 
-// 第 i 格。堆叠时第 i / 4 页，每页先上后下、从左往右；一行大图标时从 s_trayFirst 个开始排，竖排时一格格往下排
+// 堆叠时按阅读顺序排，一行大图标时从 s_trayFirst 个开始排。
 RectF TrayCellRect(int i) {
     const Layout& L = s_L;
     PointF o = TrayOrigin();
@@ -1542,13 +1599,13 @@ RectF TrayCellRect(int i) {
         int k = i - s_trayFirst;
         return Vertical() ? RectF(o.X, o.Y + k * L.cellH, L.cellW, L.cellH) : RectF(o.X + k * L.cellW, o.Y, L.cellW, L.cellH);
     }
-    int k = i % 4;
-    return RectF(o.X + (k % 2) * L.cellW, o.Y + (k / 2) * L.cellH, L.cellW, L.cellH);
+    int k = i % TrayPageSize(), columns = Vertical() ? 2 : s_trayRowMax;
+    return RectF(o.X + (k % columns) * L.cellW, o.Y + (k / columns) * L.cellH, L.cellW, L.cellH);
 }
 
 bool TrayOnPage(int i) {
     if (s_trayStyle == kTrayRow) return i >= s_trayFirst && i < s_trayFirst + TrayRowVisible();
-    return i / 4 == s_trayPage;
+    return i / TrayPageSize() == s_trayPage;
 }
 
 int TrayAt(int x, int y) {
@@ -1863,10 +1920,12 @@ void ApplyFreeLayout(Layout& L) {
     for (int m = 0; m < kModuleCount; ++m) {
         if (LaidActual(m) || !s_freePresent[m]) continue;
         B = FreeRect(m);
-        if (m == kModTray && s_trayStyle == kTrayRow && TrayCells() > 0) {  // 一行大图标：框多长显示几个
+        if (m == kModTray && (s_trayStyle == kTrayRow || g_settings.trayColumns) && TrayCells() > 0) {
             float cell = v ? L.cellH : L.cellW, k = (v ? B.Width : B.Height) / L.tile;
-            int fits = static_cast<int>((v ? B.Height : B.Width) / (cell * k) + 0.01f);
-            s_trayRowMax = std::clamp(fits, 1, kMaxFreeTray);
+            int fits = static_cast<int>((v ? B.Height : B.Width) / std::max(0.01f, cell * k) + 0.01f);
+            int limit = g_settings.trayColumns ? g_settings.trayColumns : kMaxFreeTray;
+            if (s_trayStyle == kTrayStacked) limit = std::min(limit, (TrayCells() + 1) / 2);
+            s_trayRowMax = std::clamp(fits, 1, limit);
             L.trayW = std::min(TrayCells(), s_trayRowMax) * cell;
             s_trayFirst = std::clamp(s_trayFirst, 0, std::max(0, TrayCells() - s_trayRowMax));
         }
@@ -1934,8 +1993,12 @@ void ApplyFreeLayout(Layout& L) {
 // 鼠标所指的托盘格子的标题；堆叠又不止一页时带上第几页
 std::wstring TrayTitle(int i) {
     std::wstring name = i >= 0 && i < TrayCells() ? s_tray[i].name : L"";
-    if (!name.empty() && s_tray[i].ordinal)
-        name += L" (" + std::to_wstring(s_tray[i].ordinal) + L")";
+    if (i >= 0 && i < TrayCells()) {
+        const auto& app = s_tray[i];
+        if (!app.label.empty()) name = app.label;
+        else if (!name.empty() && app.ordinal) name += L" (" + std::to_wstring(app.ordinal) + L")";
+        if (!app.group.empty()) name = app.group + L" · " + name;
+    }
     if (TrayPages() <= 1) return name;
     if (name.empty()) return TrF(L"第 %d/%d 页", s_trayPage + 1, TrayPages());
     return TrF(L"%ls（第 %d/%d 页）", name.c_str(), s_trayPage + 1, TrayPages());
@@ -2005,7 +2068,7 @@ void DrawLabel(Graphics& g, const wchar_t* text, const Font& font, const RectF& 
 }
 
 // 格子里各种底色块的圆角：跟着面板的圆角变（面板方一点，块也方一点）；Win11 原版和系统任务栏的按钮一样是 4
-float PillRadius() { return Win11Style() ? Px(4) : std::clamp(s_L.radius * 0.55f, Px(4), Px(12)); }
+float PillRadius() { return Win11Style() ? Px(4) : std::clamp(s_L.radius * 0.65f, Px(4), Px(15)); }
 
 // 高亮块：一颗小玻璃珠，上亮下暗，带一圈细亮边。Win11 原版是平的一块，和系统任务栏鼠标指着的按钮一样
 void DrawPill(Graphics& g) {
@@ -2026,11 +2089,11 @@ void DrawPill(Graphics& g) {
         return;
     }
     PointF top(0, r.Y - 1), bottom(0, r.Y + r.Height + 1);
-    LinearGradientBrush fill(top, bottom, pal.pillTop, pal.pillBottom);
+    const bool light = ToneLight();
+    LinearGradientBrush fill(top, bottom, light ? Color(152, 255, 255, 255) : pal.pillTop,
+                             light ? Color(60, 155, 178, 208) : pal.pillBottom);
     g.FillPath(&fill, &path);
-    LinearGradientBrush rimBrush(top, bottom, pal.pillRim, Color(pal.pillRim.GetA() / 5, 255, 255, 255));
-    Pen rim(&rimBrush, std::max(1.0f, Px(1)));
-    g.DrawPath(&rim, &path);
+    DrawLiquidRim(g, path, r, s_scale, light, pal.pillRim);
 }
 
 // 在任务栏上闪着（来了消息）的窗口用的橙色
@@ -2065,7 +2128,27 @@ void DrawScreenBadge(Graphics& g, const RectF& tile, HWND hwnd) {
     g.DrawString(text.c_str(), -1, &font, r, &format, &brush);
 }
 
+float s_lens = 0, s_lensAmount = 0;
+double s_lensAt = 0;
+bool UpdateLens(double now) {
+    const bool enabled = g_settings.extra.magnify && !SavingPower() && !s_editing && !s_preview;
+    const bool hover = enabled && s_hover > 0 && s_iconPress.index < 0;
+    const float target = hover ? static_cast<float>(s_hover) : s_lens;
+    const float amount = hover ? 1.0f : 0.0f;
+    if (amount == s_lensAmount && target == s_lens) return false;
+    if (!s_lensAmount) s_lens = target;
+    const float t = enabled && AnimationsOn() ?
+        static_cast<float>(1 - std::exp(-std::clamp(now - s_lensAt, 4.0, 22.0) / 48)) : 1.0f;
+    s_lensAt = now;
+    s_lens += (target - s_lens) * t;
+    s_lensAmount += (amount - s_lensAmount) * t;
+    if (std::abs(target - s_lens) < .01f) s_lens = target;
+    if (std::abs(amount - s_lensAmount) < .01f) s_lensAmount = amount;
+    return true;
+}
+
 void DrawTile(Graphics& g, int idx) {
+    if (s_iconPress.window && s_iconPress.hasDragImage && s_iconPress.index + 1 == idx) return;
     const Palette& pal = Colors();
     RectF r = TileRect(idx);
     float cx = r.X + r.Width / 2, cy = r.Y + r.Height / 2;
@@ -2084,6 +2167,10 @@ void DrawTile(Graphics& g, int idx) {
 
     const Tile& item = s_items[idx - 1];
     bool urgent = IsUrgentItem(idx - 1);
+    if (s_lensAmount > 0) {
+        const float d = std::abs(idx - s_lens);
+        glyph *= 1 + s_lensAmount * .48f * std::max(0.0f, 1 - d / 1.8f);
+    }
     if (urgent) {  // 和系统任务栏上闪烁的按钮一样垫一块橙色的底
         RectF bg = r;
         bg.Inflate(-0.5f, -0.5f);
@@ -2103,7 +2190,28 @@ void DrawTile(Graphics& g, int idx) {
         iconRect.Inflate(-inset, -inset);
     }
     if (item.icon) g.DrawImage(item.icon.get(), iconRect);
-    else FillRound(g, iconRect, Px(4), pal.separator);
+    else if (item.launch.rfind(L"=", 0) == 0) {
+        FillRound(g, iconRect, Px(4), pal.accent);
+        SolidBrush mark(OnAccent());
+        for (float offset : {-0.12f, 0.12f})
+            g.FillRectangle(&mark, cx-is*.28f, cy+is*offset-is*.044f, is*.56f, is*.088f);
+    } else {
+        FillRound(g, iconRect, Px(4), pal.separator);
+        if (!item.title.empty() && s_fontFamily) {
+            Font font(s_fontFamily.get(), is * .56f, FontStyleRegular, UnitPixel);
+            StringFormat center(StringFormatFlagsNoWrap);
+            center.SetAlignment(StringAlignmentCenter);
+            center.SetLineAlignment(StringAlignmentCenter);
+            SolidBrush ink(pal.text);
+            const int count = item.title.size() > 1 && IS_SURROGATE_PAIR(item.title[0], item.title[1]) ? 2 : 1;
+            g.DrawString(item.title.c_str(), count, &font, iconRect, &center, &ink);
+        }
+    }
+    if (urgent && g_settings.extra.badges) {
+        const float d = std::max(4.0f, is * .33f);
+        RectF mark(iconRect.GetRight() - d * .7f, iconRect.Y - d * .2f, d, d);
+        FillRound(g, mark, d / 2, Color(255,224,55,65));
+    }
     if (item.windows.empty()) DrawScreenBadge(g, r, item.hwnd);
 
     // 和 Win11 任务栏一样：当前窗口是一条长的强调色短线，其它打开的窗口是短点，没运行的固定应用没有。
@@ -2113,7 +2221,15 @@ void DrawTile(Graphics& g, int idx) {
     if (Vertical()) bar = RectF(s_edge == kEdgeLeft ? r.X + Px(3) : r.X + r.Width - Px(6), cy - len / 2, Px(3), len);
     if (urgent) FillRound(g, bar, Px(1.5f), UrgentColor());
     else if (item.active) FillRound(g, bar, Px(1.5f), pal.accent);
-    else if (item.hwnd) FillRound(g, bar, Px(1.5f), pal.running);
+    else if (item.hwnd) {
+        const bool allMinimized = item.windows.empty() ? IsIconic(item.hwnd) != FALSE :
+            std::all_of(item.windows.begin(), item.windows.end(), [](HWND hwnd) { return IsIconic(hwnd) != FALSE; });
+        if (!allMinimized) FillRound(g, bar, Px(1.5f), pal.running);
+        else {
+            Pen ring(pal.running, std::max(1.0f, Px(1)));
+            g.DrawEllipse(&ring, bar.X + bar.Width/2 - Px(2), bar.Y + bar.Height/2 - Px(2), Px(4), Px(4));
+        }
+    }
 }
 
 // ---- 音量和亮度 ----
@@ -2276,6 +2392,7 @@ void DrawCapsule(Graphics& g, int which, bool hot) {
             g.Restore(state);
         }
     }
+    if (!Win11Style()) DrawLiquidRim(g, path, box, s_scale, ToneLight(), pal.pillRim);
     if (which == 0 && s_hoverControl == kVolumeIcon && s_hasVolume) {  // 喇叭能点
         float d = t - Px(4);
         FillRound(g, RectF(sl.icon.X + (sl.icon.Width - d) / 2, sl.icon.Y + (sl.icon.Height - d) / 2, d, d), d / 2,
@@ -2306,7 +2423,7 @@ void DrawSlider(Graphics& g, int which) {
 
     // 横着的槽，或者竖着的（下边是 0）
     bool vertical = sl.vertical;
-    float h = Px(4);
+    float h = Px(Win11Style() ? 4.0f : 5.0f);
     auto span = [&](float from, float to) {  // 槽上从 from 到 to 的一段
         float lo = std::min(from, to), len = std::fabs(to - from);
         return vertical ? RectF(sl.c - h / 2, lo, h, len) : RectF(lo, sl.c - h / 2, len, h);
@@ -2319,8 +2436,12 @@ void DrawSlider(Graphics& g, int which) {
     const Color& fill = dim ? pal.subtle : pal.accent;
     if (std::fabs(pos - sl.a0) > 0.5f) FillRound(g, span(sl.a0, pos), h / 2, fill);
 
-    // 滑块：和 Win11 一样，外圈一个圆片，中间一个强调色的点，鼠标放上去时点变大
     float x = vertical ? sl.c : pos, y = vertical ? pos : sl.c;
+    if (!Win11Style()) {
+        DrawLiquidThumb(g, x, y, s_scale, hot, vertical);
+        return;
+    }
+    // Win11 滑块：外圈一个圆片，中间一个强调色的点，鼠标放上去时点变大
     float R = Px(9);
     SolidBrush shadow(Color(40, 0, 0, 0));
     g.FillEllipse(&shadow, x - R, y - R + Px(1), 2 * R, 2 * R);
@@ -2636,7 +2757,7 @@ void DrawTray(Graphics& g) {
         FillRound(g, r, row ? Px(10) : Px(6), pal.pillTop);
     }
     auto drawIcon = [&](int i, float dx) {
-        if (s_trayPress.hasDragImage && s_trayPress.index == i) return;
+        if (!s_iconPress.window && s_iconPress.hasDragImage && s_iconPress.index == i) return;
         RectF iconRect = TrayGlyphRect(i);
         iconRect.X += dx;
         if (s_tray[i].icon || s_tray[i].iconLarge) DrawTrayIcon(g, s_tray[i], iconRect);
@@ -2667,7 +2788,8 @@ void DrawTray(Graphics& g) {
 
     RectF group = TrayGroupRect();
     auto drawPage = [&](int page, float dx) {
-        for (int i = page * 4; i < std::min(cells, page * 4 + 4); ++i) drawIcon(i, dx);
+        const int start = page * TrayPageSize();
+        for (int i = start; i < std::min(cells, start + TrayPageSize()); ++i) drawIcon(i, dx);
     };
     double t = TrayFlipT();
     if (t < 1.0) {
@@ -2795,8 +2917,16 @@ const wchar_t* EdgeLabel(int edge) {
 std::wstring PanelTitle() {
     int shown = s_hover >= 0 ? s_hover : s_sel;
     if (s_editing) return TrF(L"%ls · %ls", EdgeLabel(s_edge), EditText().c_str());
-    if (s_trayPress.phase == TrayPressPhase::Dragging)
-        return Tr(s_trayPress.outside ? L"松手隐藏 · Ctrl+Z 撤销" : L"拖出面板可隐藏");
+    if (s_iconPress.phase == IconPressPhase::Dragging) {
+        if (s_iconPress.window) return Tr(L"拖到另一屏移动 · 按住 Shift 选择分屏");
+        const int from = s_iconPress.index, to = s_iconPress.target;
+        if (!s_iconPress.outside && from >= 0 && from < TrayCells() && to >= 0 && to < TrayCells() &&
+            s_tray[from].group != s_tray[to].group) {
+            if (s_tray[to].group.empty()) return Tr(L"松手移出分组");
+            return TrF(L"松手移到“%ls”分组", s_tray[to].group.c_str());
+        }
+        return Tr(s_iconPress.outside ? L"松手隐藏 · Ctrl+Z 撤销" : L"拖到同组图标排序，拖出面板隐藏");
+    }
     if (s_drag != kNone) return SliderText(SliderOf(s_drag));
     if (s_hoverControl != kNone) return SliderText(SliderOf(s_hoverControl));
     if (s_hoverRadio >= 0) return RadioText(s_radioIds[s_hoverRadio]);
@@ -3104,7 +3234,7 @@ HWND LiveWindow(const Tile& item) {
 }
 
 bool ThumbAllowed() {
-    return s_open && !s_preview && s_anim == Anim::None && s_drag == kNone && s_trayPress.index < 0 && !s_editing && !s_menuOpen &&
+    return s_open && !s_preview && s_anim == Anim::None && s_drag == kNone && s_iconPress.index < 0 && !s_editing && !s_menuOpen &&
            !s_startMode && s_trayHot < 0;
 }
 
@@ -3163,8 +3293,9 @@ void SyncThumb() {
     }
     s_thumbIdx = idx;
     bool shown = Thumb_IsShown(s_hwnd);
-    if (idx > 0 && shown) ShowThumbNow();  // 已经在显示：直接换成当前格子的整组
-    else if (idx > 0 || shown) SetTimer(s_hwnd, kTimerThumb, idx > 0 ? kThumbShowMs : kThumbHideMs, nullptr);
+    if (idx > 0 && (shown || !g_settings.previewDelayMs)) ShowThumbNow();
+    else if (idx > 0 || shown)
+        SetTimer(s_hwnd, kTimerThumb, idx > 0 ? static_cast<UINT>(g_settings.previewDelayMs) : kThumbHideMs, nullptr);
     else KillTimer(s_hwnd, kTimerThumb);
 }
 
@@ -3547,16 +3678,8 @@ void OnShot() {
             ++s_still;
         }
     }
-    UINT next;
-    if (s_still == 0) {
-        next = 10;
-    } else if (s_still < kStillTicks) {
-        next = 30;
-    } else {
-        SetExclude(false);
-        next = 300;
-    }
-    SetTimer(s_hwnd, kTimerLive, next, nullptr);
+    if (s_still >= (SavingPower() ? 3 : kStillTicks)) SetExclude(false);
+    SetTimer(s_hwnd, kTimerLive, CaptureInterval(s_still), nullptr);
 }
 
 void RequestFrame() {
@@ -3587,9 +3710,17 @@ void EndHoverOpen() {
     KillTimer(s_hwnd, kTimerHoverLeave);
 }
 
-TrayPress EndTrayPress(bool cancelled) {
-    TrayPress press = std::exchange(s_trayPress, TrayPress{});
+void EndSliderDrag(bool cancelled) {
+    if (s_drag == kNone) return;
+    s_drag = kNone;
+    if (cancelled) s_ignoreLeftUp = true;
+    if (GetCapture() == s_hwnd) ReleaseCapture();
+}
+
+IconPress EndIconPress(bool cancelled) {
+    IconPress press = std::exchange(s_iconPress, IconPress{});
     if (press.index < 0) return press;
+    if (press.window) HideSnapPreview();
     if (cancelled) {
         s_ignoreLeftUp = true;
         if (press.hasDragImage) TrayDrag_End(false);
@@ -3597,7 +3728,8 @@ TrayPress EndTrayPress(bool cancelled) {
     s_hoverTray = -1;
     s_overTray = false;
     if (GetCapture() == s_hwnd) ReleaseCapture();
-    if (press.phase == TrayPressPhase::Dragging) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    if (press.IsTile()) s_hover = -1;
+    if (press.phase == IconPressPhase::Dragging) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
     return press;
 }
 
@@ -3613,7 +3745,7 @@ void HideNow() {
     s_editHover = kPartNone;
     s_hoverModule = -1;
     HideThumb();
-    EndTrayPress(true);
+    EndIconPress(true);
     EndStartMode();
     EndTrayMode();
     EndHoverOpen();
@@ -3621,11 +3753,12 @@ void HideNow() {
         Log(L"迷你任务栏%ls收起（开了 %.0f 毫秒）", s_cur ? L"另一条" : L"", NowMs() - s_shownAt);
     FinishPanelMetrics(L"收起");
     s_open = false;
+    s_appsPending = false;
     s_preview = false;
     UpdatePopupClickWatch();
     KillTimer(s_hwnd, kTimerPreview);
     KillTimer(s_hwnd, kTimerRefocus);
-    if (AnyModuleSet(&ModuleSet::tray)) Tray_Refresh();  // 下次弹出时用新的
+    if (AnyModuleSet(&ModuleSet::tray)) Tray_Request(false);
     s_anim = Anim::None;
     s_drag = kNone;
     if (GetCapture() == s_hwnd) ReleaseCapture();
@@ -3650,7 +3783,7 @@ bool s_scaleLayout = false;
 // 要处理哪一条就先换上它（InPanel，出了作用域换回来）。窗口的消息、对外的 Popup_ 函数一进来就换到对应的那条。
 // 以后加了这种每条各一份的变量，要加进下面的表里；两条共用的（字体、读到过的亮度这些）不加
 #define TP_PANEL_VARS(X) \
-    X(s_hwnd) X(s_multiBar) X(s_placed) X(s_frameSeq) X(s_items) X(s_allItems) X(s_filter)\
+    X(s_hwnd) X(s_multiBar) X(s_placed) X(s_frameSeq) X(s_items) X(s_allItems) X(s_filter) X(s_appsPending)\
     X(s_lockedItemsW) X(s_tileGrow) X(s_holderRoom) X(s_keyNav) X(s_menuOpen) X(s_lastMouse)\
     X(s_thumbWant) X(s_thumbIdx) X(s_prevForeground) X(s_keepPrevForeground) X(s_bounds)\
     X(s_trayRowMax) X(s_scale) X(s_monitorScale) X(s_dpiPending) X(s_L) X(s_width) X(s_height) X(s_pos)\
@@ -3669,7 +3802,7 @@ bool s_scaleLayout = false;
     X(s_animStart) X(s_lastSlide) X(s_lastAlpha) X(s_hideFromSlide) X(s_hideFromAlpha) X(s_framePosted)\
     X(s_sliderOn) X(s_sliderPill) X(s_sliders) X(s_monitor) X(s_forceMonitor) X(s_hasVolume)\
     X(s_volume) X(s_muted) X(s_brightness) X(s_brightnessEdited) X(s_hoverControl) X(s_drag)\
-    X(s_wheelRest) X(s_tray) X(s_trayFirst) X(s_trayStyle) X(s_hoverTray) X(s_overTray) X(s_trayPress)\
+    X(s_wheelRest) X(s_tray) X(s_trayFirst) X(s_trayStyle) X(s_hoverTray) X(s_overTray) X(s_iconPress)\
     X(s_trayPage) X(s_flipFrom) X(s_flipDir) X(s_flipStart) X(s_trayMode) X(s_trayModeAt)\
     X(s_trayIdleAt) X(s_trayHot) X(s_trayRefocused) X(s_radioCount) X(s_radioIds) X(s_radioRects)\
     X(s_radio) X(s_hoverRadio) X(s_radioFailed) X(s_radioPolls) X(s_showMedia) X(s_showIme)\
@@ -3678,7 +3811,7 @@ bool s_scaleLayout = false;
     X(s_hoverExtra) X(s_edgeSince) X(s_edgeArmed) X(s_hoverOpen) X(s_hoverAwayAt) X(s_compact)\
     X(s_startPending) X(s_followStart) X(s_startMode) X(s_startSeen) X(s_startTyped) X(s_startAt) X(s_startClosedAt)\
     X(s_glass) X(s_base) X(s_baseValid) X(s_canvasDC) X(s_canvas) X(s_canvasOld)\
-    X(s_bits) X(s_canvasW) X(s_canvasH) X(s_pillIndex) X(s_pillAt) X(s_pillFrom)\
+    X(s_lens) X(s_lensAmount) X(s_lensAt) X(s_bits) X(s_canvasW) X(s_canvasH) X(s_pillIndex) X(s_pillAt) X(s_pillFrom)\
     X(s_pillTo) X(s_pillStart) X(s_boxFrom) X(s_boxStart) X(s_freePresent) X(s_mediaCutAt) X(s_mediaCut) X(s_layer)\
     X(s_layerValid) X(s_liveMode) X(s_liveUsedAffinity) X(s_captureRetryLogged) X(s_excluded) X(s_excludedAt) X(s_still)\
     X(s_shotSeq) X(s_liveCapture)\
@@ -3690,6 +3823,7 @@ struct PanelVars {
 #undef TP_PANEL_DECL
 };
 PanelVars s_panels[kPopupPanelCount]{};  // 当前载入的那一格留空
+bool s_trayPending = false;  // 托盘在所有面板间共享，一次扫描只需补刷一次
 UINT s_vblankSeq = 0;  // 等过几次屏幕刷新（见 FrameWait）
 
 template <class T>
@@ -3797,7 +3931,7 @@ RECT PanelBounds(const MONITORINFO& mi, float scale) {
 
 void ApplyPanelDpi() {
     if (!s_dpiPending || !s_open || s_anim != Anim::None || s_menuOpen || s_trayMode || s_drag != kNone ||
-        s_trayPress.index >= 0 || EditDragging())
+        s_iconPress.index >= 0 || EditDragging())
         return;
     s_dpiPending = false;
     MONITORINFO mi = {sizeof(mi)};
@@ -3875,11 +4009,14 @@ void Frame() {
     float slide = 0;
     BYTE alpha = 255;
     bool more = false, start = false, shown = false;
-    bool on = AnimationsOn();  // 系统里关了动画效果：一下子出来、收起
+    bool on = AnimationsOn() && !SavingPower();
+    const double elapsed = (now - s_animStart) * g_settings.extra.speed / 100;
+    const double fade = g_settings.extra.fade / 100.0;
+    if (UpdateLens(now)) { s_layerValid = false; more = true; }
     if (s_anim == Anim::Showing) {
-        double t = on ? std::min(1.0, (now - s_animStart) / (s_compact ? kStartShowMs : kShowMs)) : 1.0;
+        double t = on ? std::min(1.0, elapsed / (s_compact ? kStartShowMs : kShowMs)) : 1.0;
         slide = static_cast<float>((1 - EaseOutBack(t)) * SlideDistance());
-        alpha = static_cast<BYTE>(std::lround(255 * std::min(1.0, t * 3)));
+        alpha = static_cast<BYTE>(std::lround(255 * (1 - fade * (1 - std::min(1.0, t * 3)))));
         start = s_startPending && t >= kStartAt;  // 第二段：画完这一帧打开开始菜单
         if (t >= 1) {
             s_anim = Anim::None;
@@ -3888,13 +4025,13 @@ void Frame() {
             more = true;
         }
     } else if (s_anim == Anim::Hiding) {
-        double t = on ? std::min(1.0, (now - s_animStart) / kHideMs) : 1.0;
+        double t = on ? std::min(1.0, elapsed / kHideMs) : 1.0;
         if (t >= 1) {
             HideNow();
             return;
         }
         slide = static_cast<float>(s_hideFromSlide + t * t * t * (SlideDistance() - s_hideFromSlide));
-        alpha = static_cast<BYTE>(std::lround(s_hideFromAlpha * (1 - t)));
+        alpha = static_cast<BYTE>(std::lround(s_hideFromAlpha * (1 - t * fade)));
         more = true;
     } else if (!s_open) {
         return;
@@ -3922,7 +4059,7 @@ void Redraw() {
     if (!s_open) return;
     s_layerValid = false;
     SyncPill();
-    if (s_anim != Anim::None || PillMoving() || TrayFlipping() || MediaAnimating() || ModulesSliding() || s_scaleLayout)
+    if (UpdateLens(NowMs()) || s_anim != Anim::None || PillMoving() || TrayFlipping() || MediaAnimating() || ModulesSliding() || s_scaleLayout)
         RequestFrame();  // 交给动画帧去画
     else Render(0, 255);
 }
@@ -3983,7 +4120,14 @@ bool UpdateBattery(const BatteryInfo& battery) {
                                 (previous.secondsLeft > 0) != (battery.secondsLeft > 0)));
 }
 
+bool PanelBusy() {
+    return s_iconPress.index >= 0 || s_drag != kNone || s_editing || s_menuOpen || s_trayMode;
+}
+
+void RefreshSearchResults();
+
 void PollPanelStatus() {
+    if (s_trayPending) Popup_TrayChanged();
     RefreshOpenImeIndicators();
     struct VolumeState { bool available = false, muted = false; float level = 0; };
     std::optional<VolumeState> volume;
@@ -3994,6 +4138,7 @@ void PollPanelStatus() {
     for (int panel : kPanelSlots) {
         InPanel in(panel);
         if (!s_open) continue;
+        if (s_appsPending) RefreshSearchResults();
         bool changed = false;
         if (s_sliderOn[0] && s_drag != kVolumeTrack) {
             if (!volume) {
@@ -4094,17 +4239,25 @@ std::vector<Tile> GroupTiles(const std::vector<Tile>& items, const std::wstring&
     result.reserve(items.size());
     std::unordered_map<std::wstring, size_t> groups;
     for (const Tile& item : items) {
-        if (!filter.empty() && item.search.find(filter) == std::wstring::npos) continue;
-        if (!item.hwnd || item.appKey.empty()) {
+        int score = 0;
+        if (!filter.empty()) {
+            score = SearchScore(item.search, filter, &item.searchIndex);
+            if (!score) continue;
+            score += UsageBonus(item.UsageKey()) + (item.hwnd ? 12 : 0);
+        }
+        if (!g_settings.groupWindows || !item.hwnd || item.appKey.empty()) {
             result.push_back(item);
+            result.back().score = score;
             continue;
         }
         auto [group, first] = groups.try_emplace(item.appKey, result.size());
         if (first) {
             result.push_back(item);
+            result.back().score = score;
             continue;
         }
         Tile& stack = result[group->second];
+        stack.score = std::max(stack.score, score);
         if (stack.windows.empty()) stack.windows.push_back(stack.hwnd);
         stack.windows.push_back(item.hwnd);
         if (item.active && !stack.active) {
@@ -4128,6 +4281,8 @@ std::vector<Tile> GroupTiles(const std::vector<Tile>& items, const std::wstring&
 // 面板宽度保持不变（玻璃背景是弹出时按这个大小截的），放不下就左右滚动。
 // keep：字没变、只是后台读完了应用列表，选着的、滚到的位置不动
 void ApplyFilter(bool keep = false) {
+    s_appsPending = false;
+    const double began = NowMs();
     if (s_lockedItemsW <= 0) s_lockedItemsW = s_L.itemsW;
     HWND keepHwnd = nullptr;
     std::wstring keepLaunch;
@@ -4136,19 +4291,35 @@ void ApplyFilter(bool keep = false) {
         keepHwnd = s_items[s_sel - 1].hwnd;
         keepLaunch = s_items[s_sel - 1].launch;
     }
-    std::wstring f = ToLower(s_filter);
+    std::wstring f = ExpandAlias(ToLower(s_filter));
     s_items = GroupTiles(s_allItems, f);
     if (!f.empty()) {
         int iconPx = IconPx();
         for (const InstalledApp& a : Apps_Match(f, kMaxAppMatches)) {
-            std::wstring name = ToLower(a.name);
-            bool shown = std::any_of(s_items.begin(), s_items.end(), [&](const Tile& t) {
-                return t.launch == a.launch || ToLower(t.pinName) == name || ToLower(t.title) == name;
+            // 同名的开始菜单项、设置页、文件和窗口可以是不同目标，只按启动路径或应用 ID 合并。
+            if (a.launch.empty()) continue;
+            constexpr wchar_t prefix[] = L"shell:AppsFolder\\";
+            const auto id = _wcsnicmp(a.launch.c_str(), prefix, ARRAYSIZE(prefix) - 1) == 0
+                                ? L"id:" + ToLower(a.launch.substr(ARRAYSIZE(prefix) - 1)) : std::wstring{};
+            const bool shown = std::any_of(s_items.begin(), s_items.end(), [&](const Tile& t) {
+                return (!t.launch.empty() && !_wcsicmp(t.launch.c_str(), a.launch.c_str())) ||
+                       (!id.empty() && t.appKey == id);
             });
             if (shown) continue;
-            auto icon = ShellItemIcon(a.launch, iconPx);
+            auto icon = Catalog_Icon(a.launch, iconPx);
             s_items.push_back({a.name, icon, nullptr, false, a.launch, a.name, icon, a.search});
+            s_items.back().score = a.score;
+            s_items.back().local = a.local;
         }
+        const std::wstring result = Calculate(f);
+        if (!result.empty()) {
+            Tile answer;
+            answer.title = L"= " + result + (UiEnglish() ? L"  ·  Enter to copy" : L"  ·  回车复制");
+            answer.launch = L"=" + result;
+            answer.score = 2000;
+            s_items.push_back(std::move(answer));
+        }
+        std::stable_sort(s_items.begin(), s_items.end(), [](const Tile& a, const Tile& b) { return a.score > b.score; });
     }
     ComputeLayout();
     s_first = 0;
@@ -4170,9 +4341,28 @@ void ApplyFilter(bool keep = false) {
     s_thumbIdx = -1;  // 格子重新排过：缩略图按新位置摆
     EnsureVisible(s_sel);
     Redraw();
+    if (!keep && !f.empty()) s_lastSearchMs = NowMs() - began;
+}
+
+void RefreshSearchResults() {
+    s_appsPending = false;
+    if (!s_open || s_preview || s_filter.empty() || !WindowsShown()) return;
+    if (PanelBusy()) s_appsPending = true;
+    else ApplyFilter(true);
 }
 
 void Launch(const std::wstring& target) {
+    if (target.rfind(L"=", 0) == 0) {
+        if (CopyPlainText(s_hwnd, target.substr(1))) HideNow();
+        else MessageBeep(MB_ICONWARNING);
+        return;
+    }
+    if (std::any_of(s_items.begin(), s_items.end(), [&](const Tile& item) { return item.local && item.launch == target; })) {
+        LaunchApp(target);
+        HideNow();
+        return;
+    }
+    if (target.rfind(L"ms-settings:", 0) != 0) RecordAppUse(target);
     LaunchApp(target);  // 趁本窗口还在前台时启动，新程序才能顺利拿到前台
     HideNow();
 }
@@ -4257,6 +4447,11 @@ void ActivateWindow(HWND hwnd, bool minimizeActive) {
         ShowWindowAsync(hwnd, SW_MINIMIZE);  // 异步：那个程序卡住时本程序不跟着卡
         return;
     }
+    for (const auto& item : s_items) {
+        if (!item.ContainsWindow(hwnd)) continue;
+        RecordAppUse(item.UsageKey());
+        break;
+    }
     s_open = false;  // 切换焦点会触发失活，这里不要再播收起动画
     if (IsIconic(hwnd)) ShowWindowAsync(hwnd, SW_RESTORE);
     ForceForeground(hwnd);  // 趁本窗口还在前台切换焦点
@@ -4289,7 +4484,7 @@ void ActivateIndex(int idx, bool newInstance = false, bool byMouse = false) {
         }
     }
     if (item.windows.empty()) {
-        ActivateWindow(item.hwnd, item.active);
+        ActivateWindow(item.hwnd, item.active && s_filter.empty());
         return;
     }
     if (byMouse) {
@@ -4324,6 +4519,7 @@ bool RemoveWindowTile(std::vector<Tile>& tiles, HWND hwnd) {
     item.appKey.clear();
     if (item.pinIcon) item.icon = item.pinIcon;
     item.search = TileSearch(item, NormalizeExeName(item.launch));
+    item.searchIndex.clear();
     auto at = std::find_if(tiles.begin(), tiles.end(), [&](const Tile& t) {
         return t.hwnd || t.pinOrder > item.pinOrder;
     });
@@ -4395,6 +4591,8 @@ enum MenuCmd : UINT {
     kCmdRestore,
     kCmdMinimize,
     kCmdMaximize,
+    kCmdTopmost, kCmdOpaque, kCmdAlpha85, kCmdAlpha70, kCmdAlpha50,
+    kCmdSnap = 20,  // 左、右、左上、右上、左下、右下
     kCmdRecent = 100,  // 最近项：kCmdRecent + 序号
     kCmdMoveTo = 200,  // 移到另一块屏幕：kCmdMoveTo + 它在 MonitorsInOrder 里的序号
     kCmdTargetWindow = 1000,  // 堆叠菜单里选单个窗口
@@ -4446,6 +4644,32 @@ void MoveToScreen(HWND h, HMONITOR to) {
     MoveWindowToMonitor(h, to);
     ForceForeground(h);
     HideNow();
+}
+
+// 以屏幕工作区为准，奇数像素留给右边和下边。负坐标的副屏也不会留缝。
+RECT SnapRect(RECT work, int zone) {
+    return ZoneRect(work, zone);
+}
+
+bool SnapWindow(HWND window, int zone, HMONITOR target = nullptr) {
+    MONITORINFO mi{sizeof(mi)};
+    if (!IsWindow(window) || zone < 0 || zone >= 15 || !(GetWindowLongPtrW(window, GWL_STYLE) & WS_THICKFRAME) ||
+        !GetMonitorInfoW(target ? target : MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mi) || IsRectEmpty(&mi.rcWork)) return false;
+    RECT rect = SnapRect(mi.rcWork, zone);
+    if (IsRectEmpty(&rect)) return false;
+    if (IsZoomed(window) || IsIconic(window)) {
+        // 一次性还原并调整位置，避免跨线程异步还原覆盖刚设置的尺寸。
+        WINDOWPLACEMENT wp{sizeof(wp)};
+        if (!GetWindowPlacement(window, &wp)) return false;
+        if (!(GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW))
+            OffsetRect(&rect, mi.rcMonitor.left - mi.rcWork.left, mi.rcMonitor.top - mi.rcWork.top);
+        wp.flags = WPF_ASYNCWINDOWPLACEMENT;
+        wp.rcNormalPosition = rect;
+        wp.showCmd = SW_SHOWNOACTIVATE;
+        return SetWindowPlacement(window, &wp) != FALSE;
+    }
+    return SetWindowPos(window, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                        SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER) != FALSE;
 }
 
 // 开始按钮：和右键系统的开始按钮一样，打开 Win+X 菜单
@@ -4560,6 +4784,7 @@ void ShowItemMenu(int idx, POINT at, HWND selected = nullptr) {
     // 菜单开着时格子可能重排（比如应用列表读完了重新筛选），先抄一份，之后按窗口句柄找
     const Tile item = s_items[idx - 1];
     HWND hwnd = selected ? selected : LiveWindow(item);
+    if (item.launch.rfind(L"=", 0) == 0 || item.launch.rfind(L"ms-settings:", 0) == 0 || item.local) return;
     if (selected && (!item.ContainsWindow(selected) || !IsWindow(selected))) return;
     if (!hwnd && item.launch.empty()) return;
 
@@ -4606,6 +4831,26 @@ void ShowItemMenu(int idx, POINT at, HWND selected = nullptr) {
         AppendMenuW(menu, MF_STRING | (iconic || zoomed ? 0 : MF_GRAYED), kCmdRestore, Tr(L"还原"));
         AppendMenuW(menu, MF_STRING | (iconic ? MF_GRAYED : 0), kCmdMinimize, Tr(L"最小化"));
         AppendMenuW(menu, MF_STRING | (!zoomed && canMaximize ? 0 : MF_GRAYED), kCmdMaximize, Tr(L"最大化"));
+        if (HMENU sub = CreatePopupMenu()) {
+            const wchar_t* const zones[] = {L"左半屏", L"右半屏", L"左上角", L"右上角", L"左下角", L"右下角",
+                L"1 / 3  ·  1", L"1 / 3  ·  2", L"1 / 3  ·  3", L"1 / 4  ·  1", L"1 / 4  ·  2", L"1 / 4  ·  3",
+                L"1 / 4  ·  4", L"自定义左侧", L"自定义右侧"};
+            for (UINT i = 0; i < ARRAYSIZE(zones); ++i) {
+                if (i == 2 || i == 6 || i == 9 || i == 13) AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+                std::wstring label = Tr(zones[i]);
+                if (i >= 13) label += L"  " + std::to_wstring(i == 13 ? g_settings.extra.split : 100 - g_settings.extra.split) + L"%";
+                AppendMenuW(sub, MF_STRING, kCmdSnap + i, label.c_str());
+            }
+            const UINT flags = GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME ? 0 : MF_GRAYED;
+            if (!AppendMenuW(menu, MF_POPUP | flags, reinterpret_cast<UINT_PTR>(sub), Tr(L"贴靠分屏"))) DestroyMenu(sub);
+        }
+        AppendMenuW(menu, MF_STRING | (GetWindowLongPtrW(hwnd,GWL_EXSTYLE) & WS_EX_TOPMOST ? MF_CHECKED : 0),
+                    kCmdTopmost, Tr(L"窗口置顶"));
+        if (HMENU opacity = CreatePopupMenu()) {
+            const wchar_t* labels[] = {L"100%", L"85%", L"70%", L"50%"};
+            for (UINT i=0; i<ARRAYSIZE(labels); ++i) AppendMenuW(opacity, MF_STRING, kCmdOpaque+i, labels[i]);
+            if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(opacity), Tr(L"窗口不透明度"))) DestroyMenu(opacity);
+        }
         if (screens.size() == 2) {
             AppendMenuW(menu, MF_STRING, kCmdMoveTo + (screens[0] == here ? 1 : 0), Tr(L"移到另一块屏幕"));
         } else if (screens.size() > 2) {
@@ -4642,6 +4887,25 @@ void ShowItemMenu(int idx, POINT at, HWND selected = nullptr) {
     // 下面这些只用上面抄下来的东西，不碰格子；趁本窗口还在前台时启动，新程序才能顺利拿到前台
     if (cmd >= kCmdRecent && cmd < kCmdRecent + recent.size()) {
         OpenRecentItem(recent[cmd - kCmdRecent], app.exe);
+        HideNow();
+        return;
+    }
+    if (cmd == kCmdTopmost || (cmd >= kCmdOpaque && cmd <= kCmdAlpha50)) {
+        const BYTE alpha[] = {255,217,179,128};
+        const bool ok = cmd == kCmdTopmost ? SetWindowPos(hwnd, GetWindowLongPtrW(hwnd,GWL_EXSTYLE) & WS_EX_TOPMOST ?
+            HWND_NOTOPMOST : HWND_TOPMOST, 0,0,0,0, SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) != FALSE :
+            ChangeWindowOpacity(hwnd, alpha[cmd - kCmdOpaque]);
+        if (!ok) MessageBeep(MB_ICONWARNING);
+        else HideNow();
+        return;
+    }
+    if (cmd >= kCmdSnap && cmd < kCmdSnap + 15) {
+        if (!SnapWindow(hwnd, static_cast<int>(cmd - kCmdSnap))) {
+            MessageBeep(MB_ICONWARNING);
+            return;
+        }
+        s_open = false;
+        ForceForeground(hwnd);
         HideNow();
         return;
     }
@@ -4692,6 +4956,7 @@ void ActivateTray(int i, bool right) {
     if (i < 0 || i >= TrayCells() || !TrayOnPage(i)) return;
     if (right && Tray_Busy()) return;
     TrayApp app = s_tray[i];
+    Tray_Used(app);
     TrayMenuAnchor anchor;
     if (right) {
         POINT at = MenuAnchor(ModRect(kModTray, TrayCellRect(i)));
@@ -4729,30 +4994,124 @@ bool OutsidePopupPanels(POINT pt) {
     return true;
 }
 
-bool TrackTrayPress(POINT pt, DWORD now) {
-    auto& press = s_trayPress;
-    if (press.index < 0 || press.index >= TrayCells()) {
-        EndTrayPress(true);
+// 不同栏可能只列出部分窗口。按相同顺序重排共有窗口，其余窗口和未启动的固定应用保留原位。
+void SyncWindowOrder(const std::vector<HWND>& order) {
+    for (int panel : kPanelSlots) {
+        if (!PeerOpen(panel)) continue;
+        InPanel peer(panel);
+        if (!WindowsShown()) continue;
+        std::unordered_map<HWND, size_t> positions;
+        for (size_t i = 0; i < s_allItems.size(); ++i)
+            if (s_allItems[i].hwnd) positions.emplace(s_allItems[i].hwnd, i);
+        std::vector<size_t> slots;
+        for (HWND hwnd : order) {
+            const auto it = positions.find(hwnd);
+            if (it != positions.end()) slots.push_back(it->second);
+        }
+        if (std::is_sorted(slots.begin(), slots.end())) continue;
+        std::vector<Tile> sorted;
+        sorted.reserve(slots.size());
+        for (size_t slot : slots) sorted.push_back(std::move(s_allItems[slot]));
+        std::sort(slots.begin(), slots.end());
+        for (size_t i = 0; i < slots.size(); ++i) s_allItems[slots[i]] = std::move(sorted[i]);
+
+        HideThumb();
+        if (!s_filter.empty()) {
+            ApplyFilter(true);
+            continue;
+        }
+        const HWND selected = s_sel > 0 && s_sel <= ItemCount() ? s_items[s_sel - 1].hwnd : nullptr;
+        s_items = GroupTiles(s_allItems);
+        if (selected) {
+            for (int i = 0; i < ItemCount(); ++i)
+                if (s_items[i].ContainsWindow(selected)) {
+                    s_sel = i + 1;
+                    break;
+                }
+            if (s_keyNav) EnsureVisible(s_sel);
+        }
+        s_hover = s_pillIndex = -1;
+        Redraw();
+    }
+}
+
+// 将整组窗口当成一个格子挪动。原始列表和显示列表都要调整，以免清空搜索或关闭窗口后跳回去。
+bool ReorderWindowTiles(int from, int to) {
+    if (!s_filter.empty() || from < 0 || from >= ItemCount() || to < 0 || to >= ItemCount() || from == to ||
+        !s_items[from].hwnd || !s_items[to].hwnd) return false;
+    if (from < to) std::rotate(s_items.begin() + from, s_items.begin() + from + 1, s_items.begin() + to + 1);
+    else std::rotate(s_items.begin() + to, s_items.begin() + from, s_items.begin() + from + 1);
+    std::unordered_map<HWND, size_t> ranks;
+    for (size_t i = 0; i < s_items.size(); ++i) {
+        const Tile& item = s_items[i];
+        if (item.hwnd) ranks[item.hwnd] = i + 1;
+        for (HWND window : item.windows) ranks[window] = i + 1;
+    }
+    auto rank = [&](HWND window) {
+        const auto it = ranks.find(window);
+        return it == ranks.end() ? size_t{0} : it->second;
+    };
+    std::stable_sort(s_allItems.begin(), s_allItems.end(), [&](const Tile& a, const Tile& b) {
+        return rank(a.hwnd) < rank(b.hwnd);
+    });
+    std::vector<HWND> windows;
+    for (const Tile& item : s_allItems)
+        if (item.hwnd) windows.push_back(item.hwnd);
+    Windows_SetOrder(windows);
+    s_hover = s_sel = to + 1;
+    s_pillIndex = s_thumbIdx = -1;
+    SyncWindowOrder(windows);
+    return true;
+}
+
+bool TrackIconPress(POINT pt, POINT client, DWORD now, bool shift = false) {
+    auto& press = s_iconPress;
+    if (press.index < 0 || (press.IsTile() ? !press.SameTile() : press.index >= TrayCells())) {
+        EndIconPress(true);
         return true;
     }
+    // 搜索结果和未运行的应用只响应单击，不参与窗口拖动。
+    if (press.IsTile() && (!press.window || !s_filter.empty())) return false;
     const auto previous = press.phase;
     const bool wasOutside = press.outside;
-    if (press.phase == TrayPressPhase::Pressed &&
+    const int wasTarget = press.target;
+    if (press.phase == IconPressPhase::Pressed &&
         (std::abs(pt.x - press.origin.x) >= press.distance || std::abs(pt.y - press.origin.y) >= press.distance)) {
-        press.phase = now - press.time >= kTrayDragHoldMs ? TrayPressPhase::Dragging : TrayPressPhase::Cancelled;
-        if (press.phase == TrayPressPhase::Dragging) {
-            const RectF rect = ModRect(kModTray, TrayGlyphRect(press.index));
-            const int px = std::clamp(static_cast<int>(std::lround(std::min(rect.Width, rect.Height))), 1, 512);
-            press.hasDragImage = TrayDrag_Begin(s_hwnd, pt, px, TrayIconAt(s_tray[press.index], px));
+        press.phase = press.window || now - press.time >= kTrayDragHoldMs ? IconPressPhase::Dragging : IconPressPhase::Cancelled;
+        if (press.phase == IconPressPhase::Dragging) {
+            if (press.window) {
+                press.hasDragImage = TrayDrag_Begin(s_hwnd, pt, std::clamp(IconPx(), 1, 512), s_items[press.index].icon);
+            } else {
+                const RectF rect = ModRect(kModTray, TrayGlyphRect(press.index));
+                const int px = std::clamp(static_cast<int>(std::lround(std::min(rect.Width, rect.Height))), 1, 512);
+                press.hasDragImage = TrayDrag_Begin(s_hwnd, pt, px, TrayIconAt(s_tray[press.index], px));
+            }
         }
     } else if (press.hasDragImage) {
         TrayDrag_Move(pt);
     }
-    press.outside = press.phase == TrayPressPhase::Dragging && OutsidePopupPanels(pt);
-    return press.phase != previous || press.outside != wasOutside;
+    press.outside = press.phase == IconPressPhase::Dragging && OutsidePopupPanels(pt);
+    if (press.phase == IconPressPhase::Dragging) {
+        if (press.window) {
+            if ((shift || (g_settings.extra.snapEdges && press.outside)) &&
+                (GetWindowLongPtrW(press.window, GWL_STYLE) & WS_THICKFRAME)) {
+                press.zone = SnapPreview(pt, shift, press.destination);
+            } else {
+                HideSnapPreview();
+                press.zone = -1;
+            }
+            const int hit = HitTest(client.x, client.y);
+            s_hover = hit > 0 && s_items[hit - 1].hwnd ? hit : -1;
+            press.target = s_hover > 0 ? s_hover - 1 : -1;
+        } else {
+            s_hoverTray = press.target = TrayPressAt(client.x, client.y);
+        }
+    }
+    return press.phase != previous || press.outside != wasOutside || wasTarget != press.target;
 }
 
-void RefreshTrayPanels(const TrayApp* restored = nullptr) {
+void RefreshTrayPanels(const TrayApp* restored = nullptr, bool background = false) {
+    s_trayPending = false;
     const auto shown = Tray_Hidden();
     int reveal = -1;
     if (restored) {
@@ -4762,7 +5121,13 @@ void RefreshTrayPanels(const TrayApp* restored = nullptr) {
     for (int panel : kPanelSlots) {
         InPanel in(panel);
         if (!s_open || !Mods().tray) continue;
-        EndTrayPress(true);
+        if (background && shown.size() == s_tray.size() &&
+            std::equal(shown.begin(), shown.end(), s_tray.begin(), Tray_SameIcon)) {
+            s_tray = shown;
+            Redraw();
+            continue;
+        }
+        EndIconPress(true);
         HideThumb();
         s_tray = shown;
         s_trayPage = std::min(s_trayPage, std::max(0, TrayPages() - 1));
@@ -4775,28 +5140,76 @@ void RefreshTrayPanels(const TrayApp* restored = nullptr) {
             if (s_trayStyle == kTrayRow)
                 s_trayFirst = std::min(reveal, TrayCells() - TrayRowVisible());
             else
-                s_trayPage = reveal / 4;
+                s_trayPage = reveal / TrayPageSize();
         }
         s_first = std::clamp(s_first, 0, std::max(0, ItemCount() - s_visible));
         UpdatePlacement();
         s_pillIndex = s_hover = -1;
+        s_hoverControl = kNone;
+        s_hoverRadio = -1;
+        s_hoverExtra = kExtraNone;
         Redraw();
     }
 }
 
-void ReleaseTrayPress(POINT client, DWORD time) {
+void ReleaseIconPress(POINT client, DWORD time, bool shift) {
     POINT screen = client;
-    bool mapped = ClientToScreen(s_hwnd, &screen) != FALSE;
-    bool captured = GetCapture() == s_hwnd;
-    if (mapped) TrackTrayPress(screen, time);
-    const TrayPress press = EndTrayPress(false);
+    if (GetCapture() != s_hwnd || !ClientToScreen(s_hwnd, &screen)) {
+        if (EndIconPress(false).hasDragImage) TrayDrag_End(false);
+        Redraw();
+        return;
+    }
+    TrackIconPress(screen, client, time, shift);
+    const IconPress press = EndIconPress(false);
+    if (press.IsTile()) {
+        if (press.hasDragImage) TrayDrag_End(false);
+        // 按住期间保持位置不动，松手时先合并最新结果，再核对按下的目标。
+        if (s_appsPending) RefreshSearchResults();
+        if (!s_open || !press.SameTile()) return;
+        if (press.phase == IconPressPhase::Pressed && HitTest(client.x, client.y) == press.index + 1) {
+            ActivateIndex(press.index + 1, shift, true);
+            return;
+        }
+        if (press.phase == IconPressPhase::Dragging) {
+            if (press.zone >= 0) {
+                if (SnapWindow(press.window, press.zone, press.destination)) {
+                    s_open = false;
+                    ForceForeground(press.window);
+                    HideNow();
+                } else MessageBeep(MB_ICONWARNING);
+                return;
+            } else if (press.outside) {
+                const HMONITOR target = MonitorFromPoint(screen, MONITOR_DEFAULTTONULL);
+                if (target && target != MonitorFromPoint(press.origin, MONITOR_DEFAULTTONULL) &&
+                    target != MonitorFromWindow(press.window, MONITOR_DEFAULTTONEAREST)) {
+                    MoveToScreen(press.window, target);
+                    return;
+                }
+            } else {
+                ReorderWindowTiles(press.index, press.target);
+            }
+        }
+        Redraw();
+        return;
+    }
     const bool valid = s_open && press.index >= 0 && press.index < TrayCells();
-    const bool hidden = valid && mapped && captured && press.outside && Tray_HideIcon(s_tray[press.index]);
+    const bool hidden = valid && press.outside && Tray_HideIcon(s_tray[press.index]);
     if (press.hasDragImage) TrayDrag_End(hidden);
     if (!valid) return;
     if (hidden) {
         RefreshTrayPanels();
-    } else if (press.phase == TrayPressPhase::Pressed && TrayPressAt(client.x, client.y) == press.index) {
+    } else if (press.phase == IconPressPhase::Dragging && press.target >= 0 &&
+               press.target < TrayCells() && press.target != press.index) {
+        const TrayApp moved = s_tray[press.index];
+        if (Tray_Reorder(moved, s_tray[press.target])) RefreshTrayPanels(&moved);
+        else Redraw();
+    } else if (press.phase == IconPressPhase::Pressed && TrayPressAt(client.x, client.y) == press.index) {
+        if (s_trayPending) {
+            const auto target = s_tray[press.index];
+            Popup_TrayChanged();
+            if (s_trayPending || !s_open || press.index >= TrayCells() || !Tray_SameIcon(target, s_tray[press.index]))
+                return;
+        }
         ActivateTray(press.index, false);
     } else {
         Redraw();
@@ -5142,12 +5555,8 @@ void StartEditing() {
     for (int panel : kPanelSlots) {
         InPanel in(panel);
         if (!s_open || s_preview || s_compact) continue;
-        EndTrayPress(true);
-        if (s_drag != kNone) {  // 拖着音量、亮度时按了 F2
-            s_ignoreLeftUp = true;
-            s_drag = kNone;
-            if (GetCapture() == s_hwnd) ReleaseCapture();
-        }
+        EndIconPress(true);
+        EndSliderDrag(true);  // 拖着音量、亮度时按了 F2
         EndHoverOpen();
         s_editing = true;
         s_wheelRest = s_editWheelRest = 0;
@@ -6972,6 +7381,34 @@ void DrawEditFrame(Graphics& g) {
     }
 }
 
+HWND CycleWindow(const std::vector<HWND>& windows, HWND current, int steps) {
+    const int count = static_cast<int>(windows.size());
+    if (count < 2 || !steps) return nullptr;
+    const auto found = std::find(windows.begin(), windows.end(), current);
+    int index = found == windows.end() ? (steps > 0 ? -1 : 0) : static_cast<int>(found - windows.begin());
+    return windows[(index + steps % count + count) % count];
+}
+
+bool SwitchByWheel(int hit, int steps) {
+    if (!s_open || s_preview || s_startMode || hit <= 0 || hit > ItemCount() || !s_items[hit - 1].hwnd) return false;
+    const Tile& item = s_items[hit - 1];
+    std::vector<HWND> windows = LiveStackWindows(item);
+    HWND current = item.active ? item.hwnd : nullptr;
+    if (!g_settings.groupWindows && !item.appKey.empty()) {
+        windows.clear();
+        for (const Tile& t : s_items) {
+            if (t.appKey != item.appKey || !t.hwnd || !IsWindow(t.hwnd)) continue;
+            windows.push_back(t.hwnd);
+            if (t.active) current = t.hwnd;
+        }
+        if (!current) current = item.hwnd;
+    }
+    HWND target = CycleWindow(windows, current, steps);
+    if (!target) return false;
+    ActivateWindow(target, false);
+    return true;
+}
+
 LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (s_hoverOpen && (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_KEYDOWN))
         EndHoverOpen();
@@ -6981,7 +7418,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case WM_SETCURSOR:
-            if (s_trayPress.phase == TrayPressPhase::Dragging) {
+            if (s_iconPress.phase == IconPressPhase::Dragging) {
                 SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                 return TRUE;
             }
@@ -7021,8 +7458,8 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_ACTIVATE: {
             const WORD activation = LOWORD(wParam);
-            if (activation == WA_INACTIVE && s_trayPress.index >= 0) {
-                EndTrayPress(true);
+            if (activation == WA_INACTIVE && s_iconPress.index >= 0) {
+                EndIconPress(true);
                 Redraw();
             }
             const int other = PanelOf(reinterpret_cast<HWND>(lParam));
@@ -7182,7 +7619,10 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             } else if (wParam == kTimerTrayMenu) {
                 WatchTrayMenu();
             } else if (wParam == kTimerTray) {
-                if (AnyModuleSet(&ModuleSet::tray) && !s_open) Tray_Refresh();
+                const auto& rules = g_settings.extra.rules;
+                if (AnyModuleSet(&ModuleSet::tray) ||
+                    std::any_of(rules.begin(), rules.end(), [](const auto& rule) { return rule.notify; }))
+                    Tray_Request(true);
             } else if (wParam == kTimerEdge) {
                 WatchEdge();
             } else if (wParam == kTimerHoverLeave) {
@@ -7191,7 +7631,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
 
         case WM_APP_APPS:
-            if (s_open && !s_filter.empty()) ApplyFilter(true);  // 应用列表刚读完：把匹配的应用补上
+            RefreshSearchResults();
             return 0;
 
         case WM_APP_MEDIA:
@@ -7230,14 +7670,14 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_MOUSEMOVE: {
             int x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
-            if (s_trayPress.index >= 0) {
+            if (s_iconPress.index >= 0) {
                 POINT pt{x, y};
                 if (!(wParam & MK_LBUTTON)) {
-                    EndTrayPress(true);
+                    EndIconPress(true);
                     Redraw();
                 } else if (ClientToScreen(hwnd, &pt)) {
-                    bool changed = TrackTrayPress(pt, static_cast<DWORD>(GetMessageTime()));
-                    if (s_trayPress.phase == TrayPressPhase::Dragging) SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                    bool changed = TrackIconPress(pt, {x, y}, static_cast<DWORD>(GetMessageTime()), (wParam & MK_SHIFT) != 0);
+                    if (s_iconPress.phase == IconPressPhase::Dragging) SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
                     if (changed) Redraw();
                 }
                 return 0;
@@ -7270,7 +7710,8 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (s_drag != kNone) {
-                SetSliderAt(SliderOf(s_drag), x, y);
+                if (GetCapture() == hwnd) SetSliderAt(SliderOf(s_drag), x, y);
+                else EndSliderDrag(true);
                 return 0;
             }
             // 正在用键盘选时，位置没变的是系统补发的（比如缩略图窗口出现了、面板重新居中），不是用户在动鼠标：
@@ -7307,7 +7748,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_MOUSELEAVE:
-            if (s_trayPress.index >= 0) return 0;
+            if (s_iconPress.index >= 0) return 0;
             s_lastMouse = {INT_MIN, INT_MIN};  // 回来时哪怕在同一个位置也要重新算
             s_editHover = kPartNone;
             s_hoverModule = s_wheelScaled = s_hoverGap = -1;
@@ -7338,21 +7779,30 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             if ((control == kVolumeTrack || control == kBrightTrack) && SliderEnabled(SliderOf(control))) {
                 s_drag = control;
                 SetCapture(hwnd);
-                SetSliderAt(SliderOf(control), x, y);
-            } else if (s_open && !s_preview && !TrayFlipping()) {
-                int index = TrayPressAt(x, y);
+                if (GetCapture() == hwnd && s_drag == control) SetSliderAt(SliderOf(control), x, y);
+                else EndSliderDrag(true);
+            } else if (s_open && !s_preview) {
+                const int hit = HitTest(x, y);
+                const Tile* tile = hit > 0 && (!s_startMode || !s_filter.empty()) ? &s_items[hit - 1] : nullptr;
+                if (tile && !tile->hwnd && tile->launch.empty()) return 0;
+                const int index = tile ? hit - 1 : TrayFlipping() ? -1 : TrayPressAt(x, y);
                 POINT pt{x, y};
                 if (index >= 0 && ClientToScreen(hwnd, &pt)) {
                     const int distance = std::max(4, static_cast<int>(std::lround(Px(6))));
-                    s_trayPress = {index, pt, static_cast<DWORD>(GetMessageTime()), distance};
-                    s_hover = -1;
+                    s_iconPress = {index, pt, static_cast<DWORD>(GetMessageTime()), distance};
+                    if (tile) {
+                        s_iconPress.window = tile->hwnd;
+                        if (!tile->hwnd) s_iconPress.launch = tile->launch;
+                    }
+                    s_hover = tile ? hit : -1;
                     s_hoverControl = kNone;
                     s_hoverRadio = -1;
                     s_hoverExtra = kExtraNone;
-                    s_hoverTray = index;
-                    s_overTray = true;
+                    s_hoverTray = tile ? -1 : index;
+                    s_overTray = !tile;
                     s_keyNav = false;
                     SetCapture(hwnd);
+                    if (GetCapture() != hwnd) EndIconPress(true);
                     HideThumb();
                     Redraw();
                 }
@@ -7362,8 +7812,9 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_LBUTTONUP: {
             if (std::exchange(s_ignoreLeftUp, false)) return 0;
-            if (s_trayPress.index >= 0) {
-                ReleaseTrayPress({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}, static_cast<DWORD>(GetMessageTime()));
+            if (s_iconPress.index >= 0) {
+                ReleaseIconPress({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}, static_cast<DWORD>(GetMessageTime()),
+                                 (wParam & MK_SHIFT) != 0);
                 return 0;
             }
             if (s_editing) {
@@ -7387,8 +7838,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             if (s_drag != kNone) {
-                s_drag = kNone;
-                ReleaseCapture();
+                EndSliderDrag(false);
                 Redraw();
                 return 0;
             }
@@ -7409,38 +7859,43 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             int hit = HitTest(x, y);
+            if (hit > 0 && (!s_startMode || !s_filter.empty())) return 0;  // 普通格子只由 ReleaseIconPress 激活
             if (hit >= 0) ActivateIndex(hit, (wParam & MK_SHIFT) != 0, true);
             else if (s_open && !s_preview && control == kNone && TrayAt(x, y) < 0) Popup_Hide(L"点击栏内空白，收起");
             return 0;
         }
 
         case WM_CAPTURECHANGED:
-            if (s_trayPress.index >= 0 && reinterpret_cast<HWND>(lParam) != hwnd) {
-                EndTrayPress(true);
+            if (s_iconPress.index >= 0 && reinterpret_cast<HWND>(lParam) != hwnd) {
+                EndIconPress(true);
                 Redraw();
             }
             if (EditDragging() && reinterpret_cast<HWND>(lParam) != hwnd) CancelEditDrag();
             if (s_drag != kNone && reinterpret_cast<HWND>(lParam) != hwnd) {
-                s_drag = kNone;
+                EndSliderDrag(true);
                 Redraw();
             }
             return 0;
 
         case WM_CANCELMODE:
-            if (s_trayPress.index >= 0) {
-                EndTrayPress(true);
+            if (s_drag != kNone) {
+                EndSliderDrag(true);
+                Redraw();
+            }
+            if (s_iconPress.index >= 0) {
+                EndIconPress(true);
                 Redraw();
             }
             if (EditDragging()) CancelEditDrag();
             break;
 
         case WM_MBUTTONUP:
-            if (s_editing || s_trayPress.index >= 0) return 0;
+            if (s_editing || s_iconPress.index >= 0) return 0;
             CloseItem(HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)));
             return 0;
 
         case WM_RBUTTONUP: {
-            if (s_trayPress.index >= 0) return 0;
+            if (s_iconPress.index >= 0) return 0;
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             if (s_editing) {
                 if (!EditDragging()) ShowEditMenu(pt);
@@ -7470,9 +7925,21 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             break;
 
         case WM_MOUSEWHEEL: {
-            if (s_trayPress.index >= 0) return 0;
             POINT pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};  // 滚轮消息给的是屏幕坐标
             int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (s_iconPress.index >= 0) {
+                if (s_iconPress.phase != IconPressPhase::Dragging) return 0;
+                s_wheelRest += delta;
+                const int steps = -s_wheelRest / WHEEL_DELTA;
+                s_wheelRest %= WHEEL_DELTA;
+                if (!steps) return 0;
+                if (s_iconPress.window) {
+                    s_first = std::clamp(s_first + steps, 0, std::max(0, ItemCount() - s_visible));
+                    s_hover = -1;
+                    Redraw();
+                } else if (TrayScrolls()) FlipTray(steps);
+                return 0;
+            }
             if (s_editing) {
                 EditWheel(pt, delta, (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) != 0);
                 return 0;
@@ -7483,7 +7950,6 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return 0;
             }
             ScreenToClient(hwnd, &pt);
-            if (s_thumbIdx > 0 && HitTest(pt.x, pt.y) == s_thumbIdx && Thumb_Scroll(hwnd, delta)) return 0;
             int control = ControlAt(pt.x, pt.y);
             s_wheelRest += delta;
             int up = s_wheelRest / WHEEL_DELTA;
@@ -7493,6 +7959,8 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 NudgeSlider(SliderOf(control), up);
             } else if (OverTray(pt.x, pt.y) && TrayScrolls()) {
                 FlipTray(-up);  // 往下滚是下一页（往后滚）
+            } else if (SwitchByWheel(HitTest(pt.x, pt.y), -up)) {
+                return 0;
             } else if (ItemCount() > s_visible) {
                 s_first = std::max(0, std::min(s_first - up, ItemCount() - s_visible));
                 // 格子在鼠标下面挪了：重新看鼠标下是哪个，缩略图也按新位置摆
@@ -7531,9 +7999,9 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             }
             const bool undoTray = wParam == 'Z' && (GetKeyState(VK_CONTROL) & 0x8000) &&
                                   !((GetKeyState(VK_SHIFT) | GetKeyState(VK_MENU)) & 0x8000);
-            if (s_trayPress.index >= 0) {
+            if (s_iconPress.index >= 0) {
                 if (wParam == VK_ESCAPE || undoTray) {
-                    EndTrayPress(true);
+                    EndIconPress(true);
                     Redraw();
                 }
                 return 0;
@@ -7588,7 +8056,7 @@ LRESULT PanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
 
         case WM_CHAR: {
-            if (!s_open || s_preview || s_editing || s_trayPress.index >= 0) return 0;
+            if (!s_open || s_preview || s_editing || s_iconPress.index >= 0) return 0;
             if (!WindowsShown()) return 0;  // 窗口格子放到了另一条上：这一条不打字筛选
             wchar_t ch = static_cast<wchar_t>(wParam);
             if (s_compact) {  // 开始菜单模式没有显示打的字的地方：开始菜单还没出来就先记下，出来以后补发给它
@@ -7714,6 +8182,7 @@ std::vector<Tile> BuildTiles(const std::vector<WindowEntry>& windows, const std:
         if (!running) {
             tiles.push_back({pin.name, pin.icon, nullptr, false, pin.launch, pin.name, pin.icon, {}, order});
             Tile& tile = tiles.back();
+            if (!pin.aumid.empty()) tile.appKey = L"id:" + pin.aumid;
             tile.search = TileSearch(tile, NormalizeExeName(pin.launch));
         }
     }
@@ -7729,6 +8198,7 @@ std::vector<Tile> BuildTiles(const std::vector<WindowEntry>& windows, const std:
         Tile& tile = tiles.back();
         tile.appKey = WindowAppKey(w, order < 0 ? nullptr : &pins[order]);
         tile.search = TileSearch(tile, NormalizeExeName(w.exePath));
+        if (w.titleIndex && w.title.find(L'\n') == w.title.npos) tile.searchIndex.push_back(*w.titleIndex);
     }
     return tiles;
 }
@@ -7790,7 +8260,7 @@ void Popup_Destroy() {
     for (int panel = kPopupPanelCount - 1; panel >= 0; --panel) {
         Use(panel);
         s_editing = false;
-        EndTrayPress(true);
+        EndIconPress(true);
         if (s_hwnd) StopLive();
         s_liveCapture = GlassCapture{};
         s_media = MediaInfo();  // 封面是 GDI+ 位图，要在 GDI+ 关掉之前放掉
@@ -7834,7 +8304,7 @@ HMONITOR MonitorForPopup(HWND fg, bool preview, bool startMenu = false) {
 void LoadModules(bool preview) {
     // 音量马上就能读到；亮度在后台读，读到之前先显示上次的值
     const ModuleSet& mods = Mods();
-    EndTrayPress(true);
+    EndIconPress(true);
     SyncSliders(false);
     s_brightness = -2;
     for (const auto& known : s_knownBrightness)
@@ -7873,7 +8343,7 @@ void LoadModules(bool preview) {
     s_showBattery = s_battery.present;
     s_hoverExtra = kExtraNone;
 
-    // 托盘图标用后台读好的，弹出期间读到的新结果留到下次。
+    // 先取缓存，后台结果到达后在没有拖动或菜单时更新。
     s_tray = mods.tray ? Tray_Hidden() : std::vector<TrayApp>();
     s_trayStyle = s_look.trayStyle;
     s_hoverTray = -1;
@@ -7882,7 +8352,7 @@ void LoadModules(bool preview) {
     s_trayFirst = 0;
     s_flipFrom = -1;
     EndTrayMode();
-    if (mods.tray && !preview) Tray_Refresh();
+    if (mods.tray && !preview) Tray_Request(false);
 }
 
 void ShowPanelWindow(bool passive, bool hover) {
@@ -7963,6 +8433,8 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
     LoadModules(preview);
 
     s_allItems = WindowsShown() ? BuildTiles(EnumerateWindows(s_prevForeground, IconPx(), s_monitor)) : std::vector<Tile>();
+    s_lensAmount = s_lens = 0;
+    UpdateIconAccent();
     s_items = GroupTiles(s_allItems);
     s_filter.clear();
     s_lockedItemsW = 0;
@@ -7973,7 +8445,7 @@ void Open(bool preview, bool startMenu, bool hover, bool companion, HMONITOR ope
     s_keyNav = false;
     s_menuOpen = false;
     s_lastMouse = {INT_MIN, INT_MIN};
-    if (!preview) Apps_Refresh(s_hwnd);  // 打字筛选时要搜的所有应用，在后台先读好
+    if (!preview) Apps_Refresh(g_mainWnd);
     FitTiles();
     FitScreen();
     UpdatePlacement();
@@ -8095,7 +8567,7 @@ void WatchHoverLeave() {
     if (!GetCursorPos(&pt)) return;
     RECT r = {s_pos.x, s_pos.y, s_pos.x + s_width, s_pos.y + s_height};
     if (PtInRect(&r, pt) || AtPopupEdge(pt, s_monitor) || Thumb_ContainsPoint(s_hwnd, pt) || s_menuOpen || s_drag != kNone ||
-        s_trayMode || s_trayPress.index >= 0) {
+        s_trayMode || s_iconPress.index >= 0) {
         s_hoverAwayAt = 0;
         return;
     }
@@ -8148,14 +8620,53 @@ void ShowCompanions() {
 // 主的那条（两条一起时连另一条）弹出来
 void ShowMain() {
     InPanel main(0);
+    Windows_BeginBatch();
     Open(false);
     if (s_multiBar) ShowCompanions();
     else MakeRoomForBottom();
+    Windows_EndBatch();
 }
 
 }  // namespace
 
 void Popup_Show() { ShowMain(); }
+
+void Popup_RefreshCatalog(bool apps) {
+    for (int panel : kPanelSlots) {
+        InPanel in(panel);
+        if (apps) {
+            RefreshSearchResults();
+            continue;
+        }
+        if (!s_open || s_preview || s_editing || !WindowsShown()) continue;
+        const int px = IconPx();
+        bool changed = false;
+        auto update = [&](Tile& tile) {
+            if (!tile.hwnd && (tile.pinOrder >= 0 || tile.launch.empty() || tile.launch.front() == L'=')) return;
+            auto icon = Catalog_Lookup(tile.hwnd, tile.launch, px);
+            if (!icon || icon == tile.icon || (!tile.windows.empty() && tile.pinIcon)) return;
+            tile.icon = std::move(icon);
+            changed = true;
+        };
+        for (auto& tile : s_allItems) update(tile);
+        for (auto& tile : s_items) update(tile);
+        if (changed) { UpdateIconAccent(); Redraw(); }
+    }
+}
+
+void Popup_TrayChanged() {
+    s_trayPending = false;
+    bool visible = false;
+    for (int panel : kPanelSlots) {
+        InPanel in(panel);
+        if (s_open && PanelBusy()) {
+            s_trayPending = true;
+            return;
+        }
+        if (s_open && Mods().tray) visible = true;
+    }
+    if (visible) RefreshTrayPanels(nullptr, true);
+}
 
 void Popup_Configure() {
     FinishEditing(false);
@@ -8219,10 +8730,12 @@ void Popup_NextScreen() {
         if (IsWindow(prev)) s_keepPrevForeground = prev;
         WaitForVBlank();  // 等屏幕上没了它再截背景
     }
+    Windows_BeginBatch();
     s_forceMonitor = to;
     Open(false);
     s_forceMonitor = nullptr;
     ShowCompanions();
+    Windows_EndBatch();
 }
 
 void Popup_FitTrayBoxes(ModuleSet (&sets)[kSideCount], int style) {
@@ -8395,7 +8908,7 @@ void HideOne(const wchar_t* reason) {
     if (s_editing) FinishEditing(false);
     s_editHover = kPartNone;
     s_drag = kNone;
-    EndTrayPress(true);
+    EndIconPress(true);
     if (GetCapture() == s_hwnd) ReleaseCapture();
     EndStartMode();
     EndTrayMode();
@@ -8463,9 +8976,19 @@ std::wstring Popup_DiagnosticPerformance() {
     std::wostringstream out;
     out << std::fixed << std::setprecision(1);
     const double now = NowMs();
+    const bool en = UiEnglish();
+    if (s_lastSearchMs >= 0)
+        out << (en ? L"Last search processing  " : L"最近一次搜索处理  ") << s_lastSearchMs << L" ms\r\n";
     for (int panel : kPanelSlots) {
         InPanel in(panel);
         if (s_metrics.started < 0) continue;
+        if (en) {
+            const wchar_t* names[] = {L"Bottom", L"Left", L"Right"};
+            out << names[ModuleSideOf(s_metrics.edge)] << L" bar";
+            if (s_metrics.firstFrameMs >= 0) out << L"    First frame " << s_metrics.firstFrameMs << L" ms";
+            out << L"    Background captures " << s_metrics.captures << L"\r\n";
+            continue;
+        }
         out << PanelName(s_metrics.edge) << L"最近一次打开";
         if (s_metrics.firstFrameMs >= 0) out << L"，首帧 " << s_metrics.firstFrameMs << L" 毫秒";
         const double elapsed = (s_metrics.elapsedMs >= 0 ? s_metrics.elapsedMs : now - s_metrics.started) / 1000;
@@ -8488,7 +9011,7 @@ void Popup_OnMouseDown(POINT screen, DWORD messageTime) {
         InPanel in(panel);
         if (!s_open || s_preview) continue;
         if (target == s_hwnd || Thumb_ContainsPoint(s_hwnd, screen) || s_menuOpen || s_startMode ||
-            EditDragging() || s_drag != kNone || s_trayPress.index >= 0) return;
+            EditDragging() || s_drag != kNone || s_iconPress.index >= 0) return;
         if (s_trayMode && (Tray_Busy() || Tray_MenuShowing() || Tray_IsMenuWindow(target))) return;
         // 快速重新打开时，队列里可能还有上一次的点击。
         dismiss |= clickAge <= now - s_shownTick;

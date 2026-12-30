@@ -301,6 +301,7 @@ void Attention_Configure() {
 bool Attention_OnMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
     if (!s_hooked || msg != s_msgShellHook) return false;
     HWND h = reinterpret_cast<HWND>(lParam);
+    if (wParam == HSHELL_WINDOWCREATED || wParam == HSHELL_WINDOWDESTROYED) Catalog_WindowsChanged();
     switch (wParam) {
         case HSHELL_FLASH:
             Flash(h);

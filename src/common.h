@@ -144,16 +144,34 @@ struct SideBarPlacement {
     int length = 0;
     int radius = 22;
 };
+struct TrayRule {
+    std::wstring key, label, group;
+    bool keep = false, notify = false;
+};
+struct Enhancements {
+    bool snapEdges = false, remember = false, recent = false;
+    bool magnify = false, dynamicAccent = false, badges = true, batterySaver = false;
+    int split = 60, speed = 100, spring = 100, fade = 100, foldDays = 0;
+    std::wstring aliases;
+    std::vector<TrayRule> rules;
+};
 struct Settings {
+    Enhancements extra;
     bool autoHideOnFullscreen = true;  // 窗口最大化或全屏时隐藏任务栏
     bool alwaysHideTaskbar = false;    // 一直隐藏任务栏：没有窗口最大化时也藏着，鼠标碰到屏幕边上也不弹出
     bool longPressPopup = true;
     int longPressMs = 1000;
     bool showPinnedApps = true;  // 迷你任务栏里显示固定在任务栏的应用
+    bool groupWindows = true;
+    int previewDelayMs = 400;
+    bool rankByUsage = true;
     ModuleSet modules[kSideCount];
     std::wstring savedLayout[kSideCount];  // 编辑模式里“保存当前布局”存下的，空 = 没存过
     int trayStyle = 0;           // 托盘图标的样式，见 TrayStyle
     std::vector<std::wstring> hiddenTrayIcons;  // 拖出隐藏的图标，旧到新排列
+    std::vector<std::wstring> trayOrder;  // + 固定在前，- 普通；标识与隐藏列表一致
+    bool trayPinnedOnly = false;
+    int trayColumns = 0;                  // 0 保持自动排布
     int popupScale = 100;        // 迷你任务栏大小，百分比（在显示器缩放的基础上再乘），编辑模式里拖面板的边改
     int popupRadius = 22;        // 迷你任务栏的圆角半径，像素（按 100% 大小算）
     int popupLength = 0;         // 迷你任务栏的长度（横排是宽，竖排是高）：占那条屏幕边的千分之几，0 = 跟着内容
@@ -247,6 +265,7 @@ void EnsureUnicodeIni();      // 写 settings.ini 之前调用：保证它是 UT
 void LoadSettings();
 void SaveSettings();
 bool SaveHiddenTrayIcons(std::vector<std::wstring> icons);
+bool SaveTrayOrder(std::vector<std::wstring> icons);
 // 一份布局（显示哪些、顺序、大小、自由布局）写成一串字 / 从一串字读回来（读不出返回 false）
 std::wstring ModuleSetText(const ModuleSet& mods);
 bool ParseModuleSetText(const std::wstring& text, ModuleSet& mods);
@@ -277,11 +296,29 @@ void SetDesktopIconsHiddenFlag(bool hidden);
 
 // 主窗口上的计时器 ID
 constexpr UINT_PTR kTimerFullscreen = 2;
+constexpr UINT_PTR kTimerSaveUsage = 91, kTimerRemember = 92, kTimerRecover = 93, kTimerImages = 94;
+constexpr UINT_PTR kTimerWindowList = 95;
 constexpr UINT_PTR kTimerShowPopup = 3;
 constexpr UINT_PTR kTimerAfterAutoHide = 4;  // 关掉自动隐藏以后收拾窗口和桌面图标
 constexpr UINT_PTR kTimerRetryOff = 5;       // 没能关掉自动隐藏，过一会儿再试
 constexpr UINT_PTR kTimerUpdate = 6;         // 自动检查更新
 constexpr UINT_PTR kTimerAfterShow = 7;      // 没开自动隐藏时：任务栏放回来以后把拉伸过的窗口缩回去
+
+// ---------------- 增强选项、诊断与窗口操作 ----------------
+bool ParseEnhancements(const std::wstring& data, Enhancements& result);
+bool SaveEnhancements(const std::wstring& path);
+void ShowEnhancements(HWND owner);
+void ShowPerformance(HWND owner);
+std::wstring PerformanceText();
+bool SavingPower();
+UINT CaptureInterval(unsigned still, bool foreground = true);
+void WindowMemory_Update(bool flush = false);
+void WindowMemory_Reset();
+void WindowTools_Stop();
+bool ChangeWindowOpacity(HWND hwnd, BYTE alpha);
+RECT ZoneRect(RECT work, int zone);
+int SnapPreview(POINT cursor, bool picker, HMONITOR& target);
+void HideSnapPreview();
 
 // 主窗口消息
 constexpr UINT WM_APP_TRAY = WM_APP + 1;       // 托盘图标的鼠标事件
@@ -293,6 +330,7 @@ constexpr UINT WM_APP_TRAY_LAUNCH = WM_APP + 7;   // 左键找不到图标时通
 constexpr UINT WM_APP_WINTAP = WM_APP + 8;        // 钩子线程通知：任务栏藏着时短按了 Win（wParam 是键码），交给 Popup_StartMenu
 constexpr UINT WM_APP_TRAY_PEEK = WM_APP + 10;    // lParam 为任务栏；wParam 1 = 临时显示，2 = 只记下，其他为请求藏回去的点击编号
 constexpr UINT WM_APP_POPUP_CLICK = WM_APP + 11;  // 拦截之外的鼠标按下，两个参数是屏幕坐标
+constexpr UINT WM_APP_IMAGES = WM_APP + 50, WM_APP_TRAY_READY = WM_APP + 51;
 
 // ---------------- 最大化 / 全屏时隐藏任务栏 ----------------
 void Fullscreen_SetEnabled(bool enabled);
@@ -369,6 +407,9 @@ void SendText(const std::wstring& text);  // 把字（\r 是回车）照打字�
 void SendWinX();  // 打开 Win+X 菜单（右键开始按钮的那个）
 
 // ---------------- 窗口列表 ----------------
+struct SearchIndex {
+    std::wstring initials, full;
+};
 struct WindowEntry {
     HWND hwnd = nullptr;
     std::wstring title;
@@ -376,12 +417,26 @@ struct WindowEntry {
     std::wstring exePath;  // 小写，用来和固定的应用对应
     std::wstring aumid;    // AppUserModelID，小写，可能为空
     bool active = false;
+    std::optional<SearchIndex> titleIndex;
 };
 // monitor：迷你任务栏弹在哪块屏幕上。系统设置成多块屏幕上的任务栏只显示自己屏幕上的窗口时，照样只列这块屏上的
 // （设置里的 popupWindows 可以改成总是列所有屏幕上的，或者总是只列这块屏上的）
 std::vector<WindowEntry> EnumerateWindows(HWND foreground, int iconPx, HMONITOR monitor);
 bool IsTaskbarWindow(HWND h, bool requireTitle = true);  // 按任务栏 / Alt+Tab 的规则算是应用窗口
 void Windows_ClearCache();
+void Windows_BeginBatch();
+void Windows_EndBatch();
+void Catalog_Stop();
+void Catalog_Reset();
+std::shared_ptr<Gdiplus::Bitmap> Catalog_Icon(const std::wstring& name, int px);
+std::shared_ptr<Gdiplus::Bitmap> Catalog_Lookup(HWND window, const std::wstring& path, int px);
+bool Catalog_Metadata(HWND hwnd, DWORD pid, int px, WindowEntry& entry);
+void Catalog_Commit();
+std::shared_ptr<Gdiplus::Bitmap> ReadWindowIcon(HWND hwnd, const std::wstring& path);
+void Catalog_Prime();
+void Catalog_WindowsChanged();
+std::vector<HWND> Catalog_Windows(HWND foreground);
+void Popup_RefreshCatalog(bool apps);
 
 // ---------------- 固定在任务栏的应用 ----------------
 struct PinnedApp {
@@ -416,6 +471,7 @@ bool AdminTask_MatchesExe();  // 计划任务是用现在这个 exe 的路径建
 // 资源管理器没在运行时显示不了，返回 false。clickUrl 不为空：点气泡时以普通权限打开这个网址
 bool ShowTrayBalloon(const wchar_t* title, const wchar_t* text, const wchar_t* clickUrl = nullptr);
 void Pinned_ClearCache();
+void Pinned_ClearThreadIcons();
 
 // ---------------- 检查更新（update.cpp，默认关闭）----------------
 // 向 GitHub Releases 要最新版本，有新版本时弹托盘气泡，点了打开下载页面（只打开网页，不下载、不安装）
@@ -428,10 +484,26 @@ void Update_Stop();                  // 退出时：停掉计时器，稍等后�
 constexpr UINT WM_APP_APPS = WM_APP + 31;  // 后台读完了，发给 Apps_Refresh 的 notify
 struct InstalledApp {
     std::wstring name;
-    std::wstring launch;  // shell:AppsFolder\<ID>
+    std::wstring launch;  // 应用 ID、系统设置链接、本机文件夹或近期快捷方式
     std::wstring search;  // 小写的名字 + 换行 + ID
+    int score = 0;        // 仅匹配结果使用
+    SearchIndex index{};
+    bool local = false;
 };
+SearchIndex IndexText(const std::wstring& text);
+int IndexedScore(const std::wstring& text, const SearchIndex& index, const std::wstring& query);
+std::wstring ExpandAlias(const std::wstring& query);
+std::wstring Calculate(const std::wstring& query);
+bool CopyPlainText(HWND owner, const std::wstring& text);
+void Apps_Invalidate();
+void FlushAppUsage();
+extern std::atomic<unsigned> g_trayScans, g_catalogLoads;
 void Apps_Refresh(HWND notify);  // 没读过或者读过超过 5 分钟就在后台重新读
+// 输入和各候选字段都用小写，字段间用换行分隔。得分越高越靠前，0 表示不匹配。
+int SearchScore(const std::wstring& fields, const std::wstring& query, std::vector<SearchIndex>* cache = nullptr);
+int UsageBonus(const std::wstring& application);
+void RecordAppUse(const std::wstring& application);
+void ClearAppUsage();
 std::vector<InstalledApp> Apps_Match(const std::wstring& filter, size_t max);  // filter 要小写，按匹配程度排序
 void Apps_Stop();                // 退出前等后台线程结束
 std::shared_ptr<Gdiplus::Bitmap> ShellItemIcon(const std::wstring& parsingName, int iconPx);  // pinned.cpp，带缓存
@@ -484,6 +556,8 @@ struct TrayApp {
     bool exact = false;     // 已确认登记的图标，只按标识定位
     int ordinal = 0;       // 同一应用有同名图标时，用序号区分提示文字
     std::wstring trayRecord;  // Win11 持久的 NotifyIconSettings 子键
+    std::wstring label{}, group{};
+    bool folded = false;
     ULONGLONG ownerStart = 0;  // 区分跨重启复用的 PID 与窗口句柄
 };
 struct TrayMenuAnchor {
@@ -493,6 +567,29 @@ struct TrayMenuAnchor {
 };
 void Tray_Refresh();                    // 在后台重新读一遍（已经在读就不管）
 std::vector<TrayApp> Tray_Hidden();  // 系统隐藏托盘中在迷你栏可见的图标
+struct TrayEntry {
+    TrayApp app;
+    std::wstring key;
+    std::wstring hiddenKey;
+    std::wstring orderKey;
+    bool pinned = false;
+    bool hidden = false;
+    bool offline = false;
+    int rule = -1;
+};
+bool Tray_Edit(HWND owner, const TrayEntry& entry);
+bool Tray_SaveRule(const TrayEntry& entry, TrayRule rule);
+void Tray_Used(const TrayApp& app);
+void Tray_Changed();
+void Tray_Request(bool idle);
+void Tray_Reset();
+void Tray_Flush();
+void Popup_TrayChanged();
+std::vector<TrayEntry> Tray_Entries();
+bool Tray_Loading();
+bool Tray_SetPinned(const TrayEntry& item, bool pinned);
+bool Tray_Restore(const TrayEntry& item);
+bool Tray_Reorder(const TrayApp& from, const TrayApp& to);
 bool Tray_SameIcon(const TrayApp& first, const TrayApp& second);
 bool Tray_HideIcon(const TrayApp& app);
 std::optional<TrayApp> Tray_UndoHide();
@@ -702,6 +799,11 @@ struct GlassSnapshot {
     std::shared_ptr<const std::vector<DWORD>> pixels;
 };
 
+// 玻璃上浮起的控件共用一圈随光向变化的反光。
+void DrawLiquidRim(Gdiplus::Graphics& g, Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r,
+                   float scale, bool light, const Gdiplus::Color& rim);
+void DrawLiquidThumb(Gdiplus::Graphics& g, float cx, float cy, float scale, bool hot, bool vertical = false);
+
 // 截下面板后面的屏幕内容，模糊并提高饱和度；按圆角矩形算出边缘的折射、色散、高光和阴影。
 // 画出来的玻璃是不透明的（背景已经画进去了），所以要和截图时的屏幕位置对齐。
 class Glass {
@@ -724,6 +826,11 @@ public:
         ++m_version;
     }
     bool Light() const { return m_light; }
+    // 设置页的文字固定用主题色，浅色时按背景亮度连续调节白色衬底。
+    void SetSettingsSurface(bool enabled) {
+        m_settingsSurface = enabled;
+        ++m_version;
+    }
     void SetScale(float scale) { m_scale = scale; }  // 只换边缘、阴影等的尺寸，背景不重新截
     // 材质（GlassStyle）。Win11 原版：没有边缘折射和高光，再模糊一些，浓浓的系统灰色着色，一圈细边框
     void SetStyle(int style) {
@@ -776,6 +883,7 @@ private:
         BYTE light = 0;        // 叠加的白光（边缘高光）；Win11 原版是边框的浓淡
         BYTE gloss = 0;        // 顶部光泽的位置权重，乘上深浅色各自的强度
         BYTE bevel = 0;        // 1 = 在边缘弯曲的一圈里，要折射取样
+        BYTE shade = 0;        // 紧靠亮边内侧的暗部
     };
     void RenderRows(DWORD* pixels, POINT origin, int slide, int slideX, int rowBegin, int rowEnd) const;
     // 着色：颜色、它的亮度、浓度，看得清文字的保底（bound）和保底打几折（guard，液态玻璃更透明时放松）
@@ -794,6 +902,7 @@ private:
     int m_w = 0, m_h = 0;
     float m_scale = 1;
     bool m_light = false;
+    bool m_settingsSurface = false;
     int m_style = kGlassLiquid;
     int m_transparency = kDefaultGlassTransparency;
     bool m_customTint = false;
@@ -863,6 +972,7 @@ std::vector<HMONITOR> MonitorsInOrder();      // 所有屏幕，从左到右（�
 HMONITOR NextMonitor(HMONITOR monitor);       // MonitorsInOrder 里的下一块，最后一块的下一块是第一块
 // 把窗口挪到另一块屏幕上：在原来那块屏的什么位置，到新的屏上还在差不多的位置；最大化的还是最大化，最小化的在那块屏上还原
 bool MoveWindowToMonitor(HWND hwnd, HMONITOR to);
+void Windows_SetOrder(const std::vector<HWND>& windows);
 void AddRoundRect(Gdiplus::GraphicsPath& path, const Gdiplus::RectF& r, float radius);
 std::shared_ptr<Gdiplus::Bitmap> BitmapFromIcon(HICON hIcon);
 double NowMs();        // 高精度时钟，毫秒

@@ -26,7 +26,7 @@ bool s_keepGdiplus = false;
 
 enum MenuId {
     ID_SHOW = 100, ID_SETTINGS, ID_CHECKUPDATE, ID_AUTOHIDE, ID_ALWAYSHIDE, ID_LONGPRESS, ID_AUTOSTART, ID_DEBUGLOG, ID_OPENLOG,
-    ID_RUNASADMIN, ID_COPYDIAGNOSTICS, ID_EXIT
+    ID_RUNASADMIN, ID_COPYDIAGNOSTICS, ID_EXIT, ID_FEATURES, ID_PERFORMANCE
 };
 
 std::mutex s_trayLock;      // 保护 s_nid 与 s_balloonUrl（后台线程失败时可能调用 ShowTrayBalloon）
@@ -34,6 +34,7 @@ bool s_balloonBusy = false;  // 并发通知走调用者的备用提示，避免
 NOTIFYICONDATAW s_nid = {};
 HICON s_trayIcon = nullptr;
 UINT s_msgTaskbarCreated = 0;
+unsigned s_recoveryRetry = 0;
 std::wstring s_balloonUrl;  // 最近一次弹出的气泡被点时要打开的网址，空 = 点了不做什么
 const wchar_t* const kHotkeyKeys[kHotkeyCount] = {L"PopupHotkey", L"PinHotkey",    L"MoveHotkey",
                                                   L"NextScreenHotkey", L"BottomHotkey", L"SideHotkey",
@@ -60,7 +61,7 @@ HICON CreateAppIcon() {
     return icon;
 }
 
-void AddTrayIcon() {
+bool AddTrayIcon() {
     NOTIFYICONDATAW nid = {};
     nid.cbSize = sizeof(nid);
     nid.hWnd = g_mainWnd;
@@ -73,7 +74,7 @@ void AddTrayIcon() {
         std::lock_guard<std::mutex> guard(s_trayLock);
         s_nid = nid;
     }
-    Shell_NotifyIconW(NIM_ADD, &nid);
+    return Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
 }
 
 void ShowPopupDeferred() {
@@ -107,6 +108,8 @@ void HandleCommand(UINT id) {
         case ID_SHOW:
             ShowPopupDeferred();
             break;
+        case ID_FEATURES: ShowEnhancements(SettingsDialog_Hwnd() ? SettingsDialog_Hwnd() : g_mainWnd); break;
+        case ID_PERFORMANCE: ShowPerformance(g_mainWnd); break;
         case ID_SETTINGS:
             SettingsDialog_Show();
             break;
@@ -172,6 +175,7 @@ void ShowTrayMenu() {
 
     AppendMenuW(menu, MF_STRING, ID_SHOW, Tr(L"显示迷你任务栏"));
     AppendMenuW(menu, MF_STRING, ID_SETTINGS, Tr(L"设置..."));
+    AppendMenuW(menu, MF_STRING, ID_FEATURES, Tr(L"增强选项"));
     AppendMenuW(menu, MF_STRING, ID_CHECKUPDATE, Tr(L"检查更新"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | check(g_settings.autoHideOnFullscreen), ID_AUTOHIDE, Tr(L"窗口最大化或全屏时隐藏任务栏"));
@@ -181,6 +185,7 @@ void ShowTrayMenu() {
     AppendMenuW(menu, MF_STRING | check(g_settings.runAsAdmin), ID_RUNASADMIN, Tr(L"以管理员身份运行（游戏里也能长按 Win）"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, ID_COPYDIAGNOSTICS, Tr(L"复制诊断摘要"));
+    AppendMenuW(menu, MF_STRING, ID_PERFORMANCE, Tr(L"性能诊断"));
     AppendMenuW(menu, MF_STRING | check(g_debugLog), ID_DEBUGLOG, Tr(L"记录诊断日志"));
     if (g_debugLog || GetFileAttributesW(LogFile().c_str()) != INVALID_FILE_ATTRIBUTES)
         AppendMenuW(menu, MF_STRING, ID_OPENLOG, Tr(L"打开诊断日志所在文件夹"));
@@ -201,6 +206,9 @@ void Shutdown() {
     Log(L"退出");
     if (HWND dlg = SettingsDialog_Hwnd()) DestroyWindow(dlg);  // 先关：关的时候会存下没存的设置、重新应用
     Hook_Uninstall();
+    FlushAppUsage();
+    Tray_Flush();
+    WindowTools_Stop();
     Brightness_Stop();
     Radios_Stop();
     Media_Stop();
@@ -217,6 +225,18 @@ void Shutdown() {
         s_balloonUrl.clear();
     }
     if (nid.cbSize) Shell_NotifyIconW(NIM_DELETE, &nid);
+}
+
+void ScheduleRecovery(HWND hwnd) {
+    s_recoveryRetry = 0;
+    KillTimer(hwnd, kTimerWindowList);
+    KillTimer(hwnd, kTimerImages);
+    Catalog_Reset();
+    Pinned_ClearCache();
+    Apps_Invalidate();
+    WindowMemory_Reset();
+    Tray_Reset();
+    SetTimer(hwnd, kTimerRecover, 1200, nullptr);
 }
 
 LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -266,6 +286,29 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                 return Fullscreen_PeekTaskbar(reinterpret_cast<HWND>(lParam), static_cast<int>(wParam)) ? 1 : 0;
             return Tray_IsCurrentCleanup(wParam) && Fullscreen_PeekTaskbar(reinterpret_cast<HWND>(lParam), 0) ? 1 : 0;
 
+        case WM_APP_IMAGES:
+            if (!SetTimer(hwnd, kTimerImages, 24, nullptr)) {
+                Catalog_Commit();
+                Popup_RefreshCatalog(false);
+            }
+            return 0;
+        case WM_APP_APPS:
+            Apps_Refresh(hwnd);  // 读取中途遇到休眠、切换语言或改动搜索范围时补读最新一代。
+            Popup_RefreshCatalog(true);
+            return 0;
+        case WM_APP_TRAY_READY:
+            Tray_Changed();
+            return 0;
+        case WM_POWERBROADCAST:
+            if (wParam == PBT_APMSUSPEND) {
+                FlushAppUsage();
+                Tray_Flush();
+                WindowMemory_Update(true);
+                Popup_DisplayChanged();
+                return TRUE;
+            }
+            if (wParam != PBT_APMRESUMEAUTOMATIC && wParam != PBT_APMRESUMESUSPEND) break;
+            [[fallthrough]];
         case WM_DISPLAYCHANGE:
             DesktopIcons_DisplayChanged();
             Fullscreen_DisplayChanged();
@@ -273,10 +316,37 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             Popup_DisplayChanged();
             Attention_DisplayChanged();
             SettingsDialog_DisplayChanged();
-            break;
+            ScheduleRecovery(hwnd);
+            return msg == WM_POWERBROADCAST ? TRUE : 0;
 
         case WM_TIMER:
-            if (wParam == kTimerFullscreen) {
+            if (wParam == kTimerSaveUsage) FlushAppUsage();
+            else if (wParam == kTimerRemember) WindowMemory_Update();
+            else if (wParam == kTimerWindowList) {
+                KillTimer(hwnd, kTimerWindowList);
+                Catalog_Prime();
+            } else if (wParam == kTimerImages) {
+                KillTimer(hwnd, kTimerImages);
+                Catalog_Commit();
+                Popup_RefreshCatalog(false);
+            } else if (wParam == kTimerRecover) {
+                KillTimer(hwnd, kTimerRecover);
+                NOTIFYICONDATAW icon{};
+                {
+                    std::lock_guard<std::mutex> guard(s_trayLock);
+                    icon = s_nid;
+                }
+                icon.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+                // Explorer 发出 TaskbarCreated 时通知区可能还没初始化完。只重试有限次数。
+                if (!Shell_NotifyIconW(NIM_MODIFY, &icon) && !AddTrayIcon() && s_recoveryRetry < 4) {
+                    SetTimer(hwnd, kTimerRecover, 2000u << s_recoveryRetry, nullptr);
+                    ++s_recoveryRetry;
+                } else s_recoveryRetry = 0;
+                Tray_Request(false);
+                Catalog_Prime();
+                Apps_Refresh(hwnd);
+                Fullscreen_Check();
+            } else if (wParam == kTimerFullscreen) {
                 Fullscreen_Check();
                 DesktopIcons_LogWindows();
             } else if (wParam == kTimerShowPopup) {
@@ -304,6 +374,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
         case WM_ENDSESSION:
             if (!wParam) return 0;
+            FlushAppUsage();
+            Tray_Flush();
+            WindowMemory_Update(true);
             DesktopIcons_SaveLayoutOnExit();
             if (lParam & ENDSESSION_CLOSEAPP) {
                 DestroyWindow(hwnd);  // 安装程序之类通过重启管理器要求退出：正常退出
@@ -333,8 +406,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (Attention_OnMessage(msg, wParam, lParam)) return 0;
     if (msg == s_msgTaskbarCreated && s_msgTaskbarCreated) {
         AddTrayIcon();  // 资源管理器重启后托盘图标需要重新添加
+        Popup_DisplayChanged();
         Fullscreen_OnTaskbarCreated();
-        Tray_Refresh();
+        ScheduleRecovery(hwnd);
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
@@ -828,24 +902,25 @@ void SaveSideBars(const Settings& st, const std::wstring& file) {
 
 namespace {
 constexpr wchar_t kHiddenTrayKey[] = L"HiddenTrayIcons";
+constexpr wchar_t kTrayOrderKey[] = L"TrayIconOrder";
 constexpr const wchar_t* kLegacyTrayFilterKeys[] = {L"TrayFilter", L"TrayApps"};
 constexpr size_t kHiddenTrayLimit = 32768;
 
-bool WriteHiddenTrayIcons(const std::vector<std::wstring>& icons, const std::wstring& file) {
+bool WriteTrayList(const wchar_t* key, const std::vector<std::wstring>& icons, const std::wstring& file) {
     std::wstring text;
     for (const auto& icon : icons) {
         if (!text.empty()) text += L'>';
         text += icon;
     }
     return text.size() < kHiddenTrayLimit - 1 &&
-           WritePrivateProfileStringW(L"General", kHiddenTrayKey, text.c_str(), file.c_str()) != FALSE;
+           WritePrivateProfileStringW(L"General", key, text.c_str(), file.c_str()) != FALSE;
 }
 }  // namespace
 
 bool SaveHiddenTrayIcons(std::vector<std::wstring> icons) {
     SettingsFileGuard guard;
     EnsureUnicodeIni();
-    if (!WriteHiddenTrayIcons(icons, SettingsFile())) {
+    if (!WriteTrayList(kHiddenTrayKey, icons, SettingsFile())) {
         Log(L"托盘：无法保存拖出隐藏的图标");
         return false;
     }
@@ -853,16 +928,32 @@ bool SaveHiddenTrayIcons(std::vector<std::wstring> icons) {
     return true;
 }
 
+bool SaveTrayOrder(std::vector<std::wstring> icons) {
+    SettingsFileGuard guard;
+    EnsureUnicodeIni();
+    if (!WriteTrayList(kTrayOrderKey, icons, SettingsFile())) return false;
+    g_settings.trayOrder = std::move(icons);
+    return true;
+}
+
 void LoadSettings() {
     SettingsFileGuard guard;
     EnsureUnicodeIni();
     std::wstring f = SettingsFile();
+    std::vector<wchar_t> buf(32768);
+    GetPrivateProfileStringW(L"General", L"Enhancements", L"", buf.data(), static_cast<DWORD>(buf.size()), f.c_str());
+    if (!ParseEnhancements(buf.data(), g_settings.extra)) g_settings.extra = Enhancements{};
     g_settings.autoHideOnFullscreen = GetPrivateProfileIntW(L"General", L"AutoHideOnFullscreen", 1, f.c_str()) != 0;
     g_settings.alwaysHideTaskbar = GetPrivateProfileIntW(L"General", L"AlwaysHideTaskbar", 0, f.c_str()) != 0;
     g_settings.longPressPopup = GetPrivateProfileIntW(L"General", L"LongPressPopup", 1, f.c_str()) != 0;
     int ms = static_cast<int>(GetPrivateProfileIntW(L"General", L"LongPressMs", kDefaultLongPressMs, f.c_str()));
     g_settings.longPressMs = std::max(kMinLongPressMs, std::min(ms, kMaxLongPressMs));
     g_settings.showPinnedApps = GetPrivateProfileIntW(L"General", L"ShowPinnedApps", 1, f.c_str()) != 0;
+    g_settings.groupWindows = GetPrivateProfileIntW(L"General", L"GroupWindows", 1, f.c_str()) != 0;
+    g_settings.rankByUsage = GetPrivateProfileIntW(L"General", L"RankByUsage", 1, f.c_str()) != 0;
+    g_settings.previewDelayMs = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"PreviewDelayMs", 400, f.c_str())), 0, 1500);
+    g_settings.trayPinnedOnly = GetPrivateProfileIntW(L"General", L"TrayPinnedOnly", 0, f.c_str()) != 0;
+    g_settings.trayColumns = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"General", L"TrayColumns", 0, f.c_str())), 0, 16);
     ModuleSet legacySide;
     for (const ModuleKey& k : kModuleSetKeys) {
         int def = k.oldKey ? static_cast<int>(GetPrivateProfileIntW(L"General", k.oldKey, k.def, f.c_str())) : k.def;
@@ -930,7 +1021,6 @@ void LoadSettings() {
     g_settings.theme = theme == kThemeLight || theme == kThemeDark ? theme : kThemeSystem;
     g_settings.glassTransparency = std::clamp(
         static_cast<int>(GetPrivateProfileIntW(L"General", L"GlassTransparency", kDefaultGlassTransparency, f.c_str())), 0, 100);
-    std::vector<wchar_t> buf(32768);
     auto text = [&](const wchar_t* key, const wchar_t* fallback = L"") {
         GetPrivateProfileStringW(L"General", key, fallback, buf.data(), static_cast<DWORD>(buf.size()), f.c_str());
         return std::wstring(buf.data());
@@ -986,18 +1076,20 @@ void LoadSettings() {
     };
     loadList(L"ExcludeApps", g_settings.excludeApps);
     loadList(L"IncludeApps", g_settings.includeApps);
-    g_settings.hiddenTrayIcons.clear();
-    DWORD hiddenLen = GetPrivateProfileStringW(L"General", kHiddenTrayKey, L"", buf.data(),
-                                              static_cast<DWORD>(buf.size()), f.c_str());
-    if (hiddenLen < buf.size() - 1) {
-        const std::wstring hidden(buf.data(), hiddenLen);
-        for (size_t begin = 0; begin < hidden.size();) {
-            size_t end = hidden.find(L'>', begin);
-            if (end == std::wstring::npos) end = hidden.size();
-            if (end > begin) g_settings.hiddenTrayIcons.push_back(hidden.substr(begin, end - begin));
+    auto readTrayList = [&](const wchar_t* key, std::vector<std::wstring>& items) {
+        items.clear();
+        DWORD length = GetPrivateProfileStringW(L"General", key, L"", buf.data(), static_cast<DWORD>(buf.size()), f.c_str());
+        if (length >= buf.size() - 1) return;
+        const std::wstring text(buf.data(), length);
+        for (size_t begin = 0; begin < text.size();) {
+            size_t end = text.find(L'>', begin);
+            if (end == std::wstring::npos) end = text.size();
+            if (end > begin) items.push_back(text.substr(begin, end - begin));
             begin = end + 1;
         }
-    }
+    };
+    readTrayList(kHiddenTrayKey, g_settings.hiddenTrayIcons);
+    readTrayList(kTrayOrderKey, g_settings.trayOrder);
     // 不隐藏任务栏的屏幕（MonitorKey），用 ; 隔开
     GetPrivateProfileStringW(L"General", L"NoHideScreens", L"", buf.data(), static_cast<DWORD>(buf.size()), f.c_str());
     g_settings.noHideScreens.clear();
@@ -1043,11 +1135,17 @@ void SaveSettings() {
     SettingsFileGuard guard;
     EnsureUnicodeIni();
     std::wstring f = SettingsFile();
+    SaveEnhancements(f);
     WritePrivateProfileStringW(L"General", L"AutoHideOnFullscreen", g_settings.autoHideOnFullscreen ? L"1" : L"0", f.c_str());
     WritePrivateProfileStringW(L"General", L"AlwaysHideTaskbar", g_settings.alwaysHideTaskbar ? L"1" : L"0", f.c_str());
     WritePrivateProfileStringW(L"General", L"LongPressPopup", g_settings.longPressPopup ? L"1" : L"0", f.c_str());
     WritePrivateProfileStringW(L"General", L"LongPressMs", std::to_wstring(g_settings.longPressMs).c_str(), f.c_str());
     WritePrivateProfileStringW(L"General", L"ShowPinnedApps", g_settings.showPinnedApps ? L"1" : L"0", f.c_str());
+    WritePrivateProfileStringW(L"General", L"GroupWindows", g_settings.groupWindows ? L"1" : L"0", f.c_str());
+    WritePrivateProfileStringW(L"General", L"RankByUsage", g_settings.rankByUsage ? L"1" : L"0", f.c_str());
+    WritePrivateProfileStringW(L"General", L"PreviewDelayMs", std::to_wstring(g_settings.previewDelayMs).c_str(), f.c_str());
+    WritePrivateProfileStringW(L"General", L"TrayPinnedOnly", g_settings.trayPinnedOnly ? L"1" : L"0", f.c_str());
+    WritePrivateProfileStringW(L"General", L"TrayColumns", std::to_wstring(g_settings.trayColumns).c_str(), f.c_str());
     for (const ModuleKey& k : kModuleSetKeys)
         WritePrivateProfileStringW(L"General", k.key, g_settings.modules[kSideBottom].*k.item ? L"1" : L"0", f.c_str());
     for (const AppModuleKey& k : kAppModuleKeys)
@@ -1109,7 +1207,8 @@ void SaveSettings() {
     saveList(L"ExcludeApps", g_settings.excludeApps);
     saveList(L"IncludeApps", g_settings.includeApps);
     saveList(L"NoHideScreens", g_settings.noHideScreens);
-    WriteHiddenTrayIcons(g_settings.hiddenTrayIcons, f);
+    WriteTrayList(kHiddenTrayKey, g_settings.hiddenTrayIcons, f);
+    WriteTrayList(kTrayOrderKey, g_settings.trayOrder, f);
     std::wstring places;
     for (const ScreenPlace& p : g_settings.screens)
         places += (places.empty() ? L"" : L";") + p.key + L"|" + std::to_wstring(p.edge) + L"|" + std::to_wstring(p.align) +
@@ -1130,9 +1229,29 @@ const wchar_t* const kLookKeys[] = {
     L"VolumeVertical", L"BrightVertical", L"SideShowVolume", L"SideShowBrightness", L"SideVolumeVertical", L"SideBrightVertical",
     L"ModuleScale", L"SideModuleScale", L"FreeLayout", L"SideFreeLayout", L"ShowStart", L"ShowWindows", L"SideShowStart",
     L"SideShowWindows", L"SecondAlign", L"SecondOffset", L"SecondLength", L"SecondRadius", L"VolumeCapsule", L"BrightCapsule",
-    L"SideVolumeCapsule", L"SideBrightCapsule"};
+    L"SideVolumeCapsule", L"SideBrightCapsule", L"TrayColumns"};
 
 std::wstring LookSection(int slot) { return L"Look" + std::to_wstring(slot); }
+
+// [General] 也常见于其它应用。至少有一个能导入的设置，才允许重置旧版备份中缺少的字段和方案。
+bool RecognizedSetting(const std::wstring& key) {
+    static const wchar_t* const other[] = {
+        L"AlwaysHideTaskbar", L"AutoHideOnFullscreen", L"BrightnessAllScreens", L"CheckUpdates", L"EdgePopup",
+        L"Enhancements", L"ExcludeApps", L"FlashAlert", L"GroupWindows", L"IncludeApps", L"KeepFloatsOnTop",
+        L"KeepOtherTaskbars", L"Language", L"LongPressMs", L"LongPressPopup", L"MarkScreens", L"NoHideScreens",
+        L"PinTopmost", L"PopupMonitor", L"PopupWindows", L"PreviewDelayMs", L"RankByUsage", L"SavedLayout",
+        L"SideSavedLayout", L"LeftSavedLayout", L"RightSavedLayout", L"ShowPinnedApps", L"TrayPinnedOnly",
+        kHiddenTrayKey, kTrayOrderKey};
+    auto matches = [&](const wchar_t* name) { return _wcsicmp(name, key.c_str()) == 0; };
+    if (std::any_of(std::begin(kLookKeys), std::end(kLookKeys), matches) ||
+        std::any_of(std::begin(other), std::end(other), matches)) return true;
+    for (const wchar_t* hotkey : kHotkeyKeys)
+        if (matches(hotkey) || matches((std::wstring(hotkey) + L"Hold").c_str()) ||
+            matches((std::wstring(hotkey) + L"HoldMs").c_str())) return true;
+    for (const wchar_t* name : kSideLookKeys)
+        if (matches(EdgeKey(kSideLeft, name).c_str()) || matches(EdgeKey(kSideRight, name).c_str())) return true;
+    return false;
+}
 
 // 把外观方案的键从一节抄到另一节。没有的键（旧版本存的方案）在目标那节也删掉，读的时候用默认值（侧边的跟着底部）
 void CopyLookKeys(const wchar_t* fromSection, const wchar_t* toSection) {
@@ -1142,8 +1261,9 @@ void CopyLookKeys(const wchar_t* fromSection, const wchar_t* toSection) {
     auto copy = [&](const wchar_t* key) {
         DWORD n = GetPrivateProfileStringW(fromSection, key, L"\x01", value, static_cast<DWORD>(buf.size()), f.c_str());
         bool missing = n == 1 && value[0] == L'\x01';
-        // 每块屏幕的位置是后来加进方案的：旧方案里没有就留着现在的
-        if (missing && (!wcscmp(key, L"PopupPerScreen") || !wcscmp(key, L"ScreenPlaces"))) return;
+        // 旧方案未保存的分屏位置、托盘列数沿用当前设置。
+        if (missing && (!wcscmp(key, L"PopupPerScreen") || !wcscmp(key, L"ScreenPlaces") || !wcscmp(key, L"TrayColumns")))
+            return;
         WritePrivateProfileStringW(toSection, key, missing ? nullptr : value, f.c_str());
     };
     for (const wchar_t* key : kLookKeys) copy(key);
@@ -1268,6 +1388,20 @@ bool ImportSettings(const std::wstring& path) {
     std::vector<wchar_t> buf(65536);
     DWORD n = GetPrivateProfileSectionW(L"General", buf.data(), static_cast<DWORD>(buf.size()), path.c_str());
     if (n == 0 || n == buf.size() - 2) return false;  // 没有设置或设置节太长、已被截断
+    bool recognized = false;
+    for (const wchar_t* p = buf.data(); *p; p += wcslen(p) + 1) {
+        const wchar_t* eq = wcschr(p, L'=');
+        if (!eq || eq == p) continue;
+        const std::wstring key(p, eq);
+        if (!recognized) recognized = RecognizedSetting(key);
+        if (!_wcsicmp(key.c_str(), L"Enhancements")) {
+            Enhancements parsed;
+            if (!ParseEnhancements(eq + 1, parsed)) return false;
+        }
+        if ((!_wcsicmp(key.c_str(), kHiddenTrayKey) || !_wcsicmp(key.c_str(), kTrayOrderKey)) &&
+            wcslen(eq + 1) >= kHiddenTrayLimit - 1) return false;
+    }
+    if (!recognized) return false;
     const std::wstring active = SettingsFile();
     if (IsSameIni(path, active)) {
         LoadSettings();
@@ -1308,7 +1442,9 @@ bool ImportSettings(const std::wstring& path) {
     // 旧备份可能有应用筛选或没有拖拽隐藏记录。
     for (const wchar_t* key : kLegacyTrayFilterKeys)
         if (!write(key)) return false;
-    if (!write(kHiddenTrayKey)) return false;
+    for (const wchar_t* key : {kHiddenTrayKey, kTrayOrderKey, L"TrayPinnedOnly", L"TrayColumns", L"GroupWindows",
+                               L"RankByUsage", L"PreviewDelayMs", L"Enhancements"})
+        if (!write(key)) return false;
     for (const wchar_t* p = buf.data(); *p; p += wcslen(p) + 1) {
         std::wstring line = p;
         size_t eq = line.find(L'=');
@@ -1398,6 +1534,13 @@ void SetAutoStart(bool enabled) {
 }
 
 void ApplySettings() {
+    if (g_mainWnd) {
+        if (g_settings.extra.remember) SetTimer(g_mainWnd, kTimerRemember, 2000, nullptr);
+        else {
+            KillTimer(g_mainWnd, kTimerRemember);
+            WindowMemory_Reset();
+        }
+    }
     // 设置窗口开着时它在预览选中的语言（关掉时会换回设置里的），别在托盘菜单里点了开关就把它打乱
     if (!SettingsDialog_Hwnd()) SetUiEnglish(LanguageIsEnglish(g_settings.language));
     NOTIFYICONDATAW tipNid = {};
@@ -1506,6 +1649,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     Popup_Init();
     DiagnosticPopupState(false);
+    SetTimer(g_mainWnd, kTimerRecover, 1000, nullptr);
     DesktopIcons_RecoverLayoutAtStartup();
     ApplySettings();
     if (g_debugLog) Fullscreen_LogState();
@@ -1522,6 +1666,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     Log(L"退出：结束后台线程");
     Tray_Stop();
+    Catalog_Stop();
     Tray_RepairVeil();
     FloatWindows_Configure(false);
     Elevation_Shutdown();

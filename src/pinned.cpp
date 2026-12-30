@@ -28,7 +28,7 @@ struct Cache {
     std::vector<PinnedApp> apps;
 };
 Cache s_cache;
-std::map<std::wstring, std::shared_ptr<Gdiplus::Bitmap>> s_iconCache;  // key: 启动路径 + 尺寸
+thread_local std::map<std::wstring, std::shared_ptr<Gdiplus::Bitmap>> s_iconCache;  // 各 COM 线程独立缓存
 
 std::wstring PinnedFolder() {
     wchar_t appdata[MAX_PATH] = {};
@@ -355,7 +355,7 @@ void ReadShortcut(const std::wstring& path, std::wstring& exePath, std::wstring&
 }
 
 std::shared_ptr<Gdiplus::Bitmap> ShellItemIcon(const std::wstring& parsingName, int iconPx) {
-    // 打字筛选时每打一个字都要取一遍，取过的（包括没取到的）直接用缓存，不再创建外壳对象
+    // 复用当前线程已经读到的位图。读取失败由外层缓存短暂限流。
     auto cached = s_iconCache.find(ToLower(parsingName) + L"|" + std::to_wstring(iconPx));
     if (cached != s_iconCache.end()) return cached->second;
     std::wstring name;
@@ -364,6 +364,7 @@ std::shared_ptr<Gdiplus::Bitmap> ShellItemIcon(const std::wstring& parsingName, 
     return icon;
 }
 
+void Pinned_ClearThreadIcons() { s_iconCache.clear(); }
 void Pinned_ClearCache() {
     s_cache = Cache();
     s_iconCache.clear();

@@ -11,7 +11,14 @@ namespace {
 // 记住每个窗口第一次出现的顺序，避免图标随 Z 序每次跳来跳去
 std::unordered_map<HWND, long long> s_order;
 long long s_seq = 0;
-std::map<std::wstring, std::shared_ptr<Gdiplus::Bitmap>> s_exeIconCache;
+thread_local std::map<std::wstring, std::shared_ptr<Gdiplus::Bitmap>> s_exeIconCache;
+struct Batch {
+    HWND foreground = nullptr;
+    HMONITOR screen = nullptr;
+    std::vector<WindowEntry> entries;
+    bool ready = false;
+};
+std::optional<Batch> s_batch;
 
 using WindowIcons = std::unordered_map<HICON, std::shared_ptr<Gdiplus::Bitmap>>;
 
@@ -75,10 +82,18 @@ bool OnlyOwnScreen(HMONITOR monitor) {
 
 }  // namespace
 
+void Windows_BeginBatch() { s_batch.emplace(); }
+void Windows_EndBatch() { s_batch.reset(); }
+
+std::shared_ptr<Gdiplus::Bitmap> ReadWindowIcon(HWND hwnd, const std::wstring& path) {
+    WindowIcons icons;
+    return GetIcon(hwnd, path, icons);
+}
+
 bool IsTaskbarWindow(HWND h, bool requireTitle) {
     if (!IsWindowVisible(h)) return false;
-    if (requireTitle && GetWindowTextLengthW(h) == 0) return false;
     if (IsOwnProcess(h)) return false;
+    if (requireTitle && GetWindowTextLengthW(h) == 0) return false;
 
     LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
     bool appWindow = (ex & WS_EX_APPWINDOW) != 0;
@@ -95,14 +110,22 @@ bool IsTaskbarWindow(HWND h, bool requireTitle) {
     return cls != L"Progman" && cls != L"WorkerW" && cls != L"Shell_TrayWnd" && cls != L"Shell_SecondaryTrayWnd";
 }
 
+// 只换本次显示的窗口的序号，保留其他屏幕上的位置，下一次弹出仍按用户的顺序。
+void Windows_SetOrder(const std::vector<HWND>& windows) {
+    std::vector<long long> slots;
+    for (HWND hwnd : windows) {
+        auto found = s_order.find(hwnd);
+        if (found == s_order.end()) return;
+        slots.push_back(found->second);
+    }
+    std::sort(slots.begin(), slots.end());
+    for (size_t i = 0; i < windows.size(); ++i) s_order[windows[i]] = slots[i];
+}
+
 std::vector<WindowEntry> EnumerateWindows(HWND foreground, int iconPx, HMONITOR monitor) {
-    std::vector<HWND> handles;
-    EnumWindows(
-        [](HWND h, LPARAM lp) -> BOOL {
-            if (IsTaskbarWindow(h)) reinterpret_cast<std::vector<HWND>*>(lp)->push_back(h);
-            return TRUE;
-        },
-        reinterpret_cast<LPARAM>(&handles));
+    if (s_batch && s_batch->ready && s_batch->screen == monitor && s_batch->foreground == foreground)
+        return s_batch->entries;
+    std::vector<HWND> handles = Catalog_Windows(foreground);
 
     // EnumWindows 按 Z 序从上到下，新出现的窗口倒序编号，让较早的窗口靠左。
     // 别的屏幕上的窗口也编号，弹在不同的屏幕上时顺序不跳
@@ -126,27 +149,28 @@ std::vector<WindowEntry> EnumerateWindows(HWND foreground, int iconPx, HMONITOR 
     std::vector<WindowEntry> result;
     result.reserve(handles.size());
     std::unordered_map<DWORD, std::wstring> paths;
-    WindowIcons windowIcons;  // 同批次共享图标，下一次枚举重新获取窗口图标
     for (HWND h : handles) {
         WindowEntry e;
         e.hwnd = h;
         e.title = GetWindowTitle(h);
-        HWND target = AppWindowTarget(h);
-        DWORD pid = 0;
-        GetWindowThreadProcessId(target, &pid);
-        if (pid) {
-            auto [it, inserted] = paths.try_emplace(pid);
-            if (inserted) it->second = ToLower(GetProcessPath(target));
-            e.exePath = it->second;
+        DWORD owner = 0;
+        GetWindowThreadProcessId(h, &owner);
+        if (!Catalog_Metadata(h, owner, iconPx, e)) {
+            // 首次遇到的窗口先保证分组与固定应用匹配，图标由后台补入。
+            HWND target = AppWindowTarget(h);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(target, &pid);
+            if (pid) {
+                auto [it, inserted] = paths.try_emplace(pid);
+                if (inserted) it->second = ToLower(GetProcessPath(target));
+                e.exePath = it->second;
+            }
+            e.aumid = GetWindowAumid(h);
         }
-        e.aumid = GetWindowAumid(h);
-        // 应用商店应用的框架窗口给不出应用自己的图标，按 AppUserModelID 向外壳要（带缓存）
-        if (!e.aumid.empty() && GetClassNameStr(h) == L"ApplicationFrameWindow")
-            e.icon = ShellItemIcon(L"shell:AppsFolder\\" + e.aumid, iconPx);
-        if (!e.icon) e.icon = GetIcon(h, e.exePath, windowIcons);
         e.active = h == foreground || h == activeRoot;
         result.push_back(std::move(e));
     }
+    if (s_batch) s_batch = Batch{foreground, monitor, result, true};
     return result;
 }
 
